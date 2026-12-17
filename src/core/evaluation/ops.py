@@ -3,8 +3,11 @@
 Conventions frozen in configs/factor_research.yaml:
 - Pearson IC on valid (factor,label) pairs; RankIC is Pearson on average ranks.
 - Displayed IC standard deviations use ddof=0; inference uses ddof=1 for the
-  plain h=1 t-stat and Bartlett-weighted Newey-West autocovariances (lag h-1)
-  for overlapping h>1 labels.
+  plain h=1 t-stat and Bartlett-weighted Newey-West autocovariances (lag 2h,
+  weight 1 - lag/(L+1)) for overlapping h>1 labels.
+- annualized_rank_icir = NW t / sqrt(valid IC days / annualization_days), so it
+  shares the long-run variance of the NW t-stat instead of scaling the daily
+  ICIR by sqrt(252), which overstates overlapping h-day labels.
 - Quantiles sort by expected_direction-adjusted factor with average ranks;
   group 1 is always the expected-best group. Monotonicity is the negative
   Spearman correlation between group number and group return (ideal = +1).
@@ -16,6 +19,8 @@ Conventions frozen in configs/factor_research.yaml:
 import math
 
 import numpy as np
+
+NW_LAG_MULTIPLIER = 2  # Newey-West lag = 2h trading days (configs: newey_west_lag_rule)
 
 
 def average_rank(values) -> np.ndarray:
@@ -63,7 +68,7 @@ def plain_t_stat(series) -> float | None:
 
 
 def newey_west_t(series, horizon) -> float | None:
-    """Mean t-stat with Bartlett NW lag h-1; h=1 uses the plain t-stat."""
+    """Mean t-stat with Bartlett NW lag 2h; h=1 uses the plain t-stat."""
     series = np.asarray(series, dtype=np.float64)
     n = len(series)
     if horizon == 1:
@@ -73,9 +78,10 @@ def newey_west_t(series, horizon) -> float | None:
     centered = series - np.mean(series)
     gamma0 = float(np.sum(centered * centered) / n)
     long_run_variance = gamma0
-    for lag in range(1, horizon):
+    max_lag = NW_LAG_MULTIPLIER * horizon
+    for lag in range(1, min(max_lag, n - 1) + 1):
         gamma = float(np.sum(centered[lag:] * centered[:-lag]) / n)
-        long_run_variance += 2.0 * (1.0 - lag / horizon) * gamma
+        long_run_variance += 2.0 * (1.0 - lag / (max_lag + 1)) * gamma
     if long_run_variance <= 0.0:
         return None
     return float(np.mean(series) / math.sqrt(long_run_variance / n))
@@ -154,7 +160,9 @@ def summarize_ic(daily_ics, daily_rank_ics, horizon, annualization_days=252) -> 
     rank_mean = result["rank_ic"]["mean"]
     rank_std = result["rank_ic"]["std"]
     icir = rank_mean / rank_std if rank_mean is not None and rank_std and rank_std > 0 else None
+    t_stat = newey_west_t(ranks, horizon)
+    years = len(ranks) / annualization_days
     result.update(rank_icir=icir,
-                  annualized_rank_icir=icir * math.sqrt(annualization_days) if icir is not None else None,
-                  rank_ic_t_stat=newey_west_t(ranks, horizon))
+                  annualized_rank_icir=t_stat / math.sqrt(years) if t_stat is not None and years > 0 else None,
+                  rank_ic_t_stat=t_stat)
     return result

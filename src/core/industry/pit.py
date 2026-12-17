@@ -36,17 +36,12 @@ than being materialized as an explicit row -- downstream consumers that need
 full-universe coverage must LEFT JOIN against core.universe output and treat
 missing matches as unknown.
 """
-from core.config.settings import load_settings
 from core.market.prices import date_window
 
 _LEVEL_COLUMNS = ["l1_code", "l1_name", "l2_code", "l2_name", "l3_code", "l3_name"]
 
 
 def build_daily_industry(store, start=None, end=None, config_root=None) -> dict:
-    research = load_settings("factor_research.yaml", config_root)
-    statuses = research["industry"]["pit_statuses"]
-    if statuses != ["pit_history", "snapshot_after_in_date", "snapshot_backfilled", "unknown"]:
-        raise ValueError("factor_research.yaml industry.pit_statuses has an unexpected value")
     calendar = store.output_relation("l1", "daily_calendar")
     member = store.output_relation("l1", "index_member_available")
     store.db.execute(f"""CREATE OR REPLACE TEMP VIEW industry_member AS

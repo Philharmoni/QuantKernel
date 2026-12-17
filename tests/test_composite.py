@@ -69,6 +69,7 @@ def _configs(tmp_path):
     research["sample"].update(evaluation_start="20200302", in_sample_end="20200311",
                               quote_coverage_end="20200313", min_cross_section_count=4,
                               quantiles=4, min_quantiles=2)
+    research["evaluation"].update(quantile_min_group_size=2)
     research["preprocessing"].update(universes=["all_a_ex_st"], min_cross_section=4,
                                      min_neutralization_df=2,
                                      processes=[{"process_id": "ws_z", "neutralize": False}])
@@ -84,15 +85,16 @@ def _configs(tmp_path):
 def _publish(store, layer, name, rows, key):
     frame = pa.Table.from_pylist(rows)
     store.db.register(f"{name}_input", frame)
-    result = store.publish(layer, name, f"SELECT * FROM {name}_input", key)
+    result = store.publish(layer, name, f"SELECT * FROM {name}_input", key,
+                           partition_by="factor_id" if "factor_id" in key else None)
     store.db.unregister(f"{name}_input")
     return result
 
 
-def _build_store(tmp_path):
+def _build_store(tmp_path, stage="stage1"):
     config_root = _configs(tmp_path)
     store = Store(Paths(PROJECT_ROOT / "tests" / "fixtures" / "golden_stage2",
-                        tmp_path / "middle"), config_root=config_root)
+                        tmp_path / "middle"), config_root=config_root, stage=stage)
     dates = [date(2020, 3, 2) + timedelta(days=i) for i in range(12)]
     codes = [f"SA{i:03d}.SZ" for i in range(1, 9)]
     _publish(store, "l1", "daily_calendar",
@@ -141,9 +143,9 @@ def _build_store(tmp_path):
     return store, config_root
 
 
-@pytest.fixture(scope="module")
-def built(tmp_path_factory):
-    store, config_root = _build_store(tmp_path_factory.mktemp("composite"))
+@pytest.fixture(scope="module", params=["stage1", "stage2"])
+def built(tmp_path_factory, request):
+    store, config_root = _build_store(tmp_path_factory.mktemp("composite"), request.param)
     correlation = build_factor_correlation(store, config_root=config_root)
     result = build_composite_factors(store, config_root=config_root)
     yield store, config_root, correlation, result
@@ -208,20 +210,79 @@ def test_composite_rebuild_is_bit_reproducible(built):
 
 def test_composites_reuse_preprocessing_and_evaluation(built):
     store, config_root, _, _ = built
+    relation = store.output_relation("l3", "factor_processed")
+    preserved = store.rows(f"SELECT * FROM {relation} WHERE factor_id IN ('rev_20','vol_20') "
+                           "ORDER BY trade_date,ts_code,factor_id,universe_id,process_id")
     processed = build_factor_processed(store, factor_ids=["composite_equal", "composite_icir_60"],
                                        merge_existing=True, config_root=config_root)
     relation = store.output_relation("l3", "factor_processed")
     ids = {row["factor_id"] for row in store.rows(f"SELECT DISTINCT factor_id FROM {relation}")}
     assert {"rev_20", "vol_20", "composite_equal", "composite_icir_60"} <= ids
     assert processed["rows"] > 0
+    assert store.rows(f"SELECT * FROM {relation} WHERE factor_id IN ('rev_20','vol_20') "
+                      "ORDER BY trade_date,ts_code,factor_id,universe_id,process_id") == preserved
     evaluated = evaluate_factors(store, factor_ids=["composite_equal", "composite_icir_60"],
                                  process_ids=["ws_z"], horizons=[1], config_root=config_root)
     assert evaluated["factor_summary"]["rows"] > 0
     summary = store.output_relation("l4", "factor_summary")
     evaluated_ids = {row["factor_id"] for row in store.rows(f"SELECT DISTINCT factor_id FROM {summary}")}
     assert evaluated_ids == {"composite_equal", "composite_icir_60"}
+    preserved = store.rows(f"SELECT * FROM {summary} WHERE factor_id='composite_icir_60' "
+                           "ORDER BY universe_id,process_id,label_id,sample_mode,segment_id,period_id")
     evaluate_factors(store, factor_ids=["composite_equal"], process_ids=["ws_z"], horizons=[1],
                      config_root=config_root, merge_existing=True)
     summary = store.output_relation("l4", "factor_summary")
     merged_ids = {row["factor_id"] for row in store.rows(f"SELECT DISTINCT factor_id FROM {summary}")}
     assert merged_ids == {"composite_equal", "composite_icir_60"}
+    assert store.rows(f"SELECT * FROM {summary} WHERE factor_id='composite_icir_60' "
+                      "ORDER BY universe_id,process_id,label_id,sample_mode,segment_id,period_id") == preserved
+
+
+def _legacy_ic_labels(store, labels, label_id, start, end):
+    from core.data.store import qs
+    return f"(SELECT trade_date, ts_code, ret, exit_date FROM {labels} WHERE label_id={qs(label_id)})"
+
+
+@pytest.mark.parametrize('stage', ['stage1', 'stage2'])
+def test_composite_materialization_and_lineage_match_legacy(tmp_path, monkeypatch, stage):
+    from core.data.store import stored_artifact_sha256
+    from core.evaluation import composite
+    from core.quality.stage2 import check_layering
+    store, config_root = _build_store(tmp_path, stage)
+    with store:
+        first = build_composite_factors(store, config_root=config_root)
+        names = {'l4/factor_ic_realized': 'factor_ic_realized',
+                 'l4/factor_composite_weight': 'factor_composite_weight',
+                 'l3/factor_composite_value': 'factor_composite_value',
+                 'l3/factor_value': 'factor_value'}
+        artifacts = {key: first[name]['primary_key'] for key, name in names.items()}
+        before = {key: {p.relative_to(store.output(*key.split('/'))).as_posix():
+                        (p.read_bytes(), p.stat().st_mtime_ns)
+                        for p in store.output(*key.split('/')).rglob('*.parquet')}
+                  for key in names}
+        build_factor_processed(store, factor_ids=['composite_equal', 'composite_icir_60'],
+                               merge_existing=True, config_root=config_root)
+        evaluate_factors(store, factor_ids=['composite_equal', 'composite_icir_60'],
+                         process_ids=['ws_z'], horizons=[1], config_root=config_root)
+        assert any(f['check'] == 'stale_upstream' for f in check_layering(
+            store, artifacts=artifacts)['failures'])
+        refreshed = composite.refresh_composite_lineage(store, first)
+        gate = check_layering(store, artifacts=artifacts, verification='audit')
+        assert gate['passed'], gate['failures']
+        for key, name in names.items():
+            root = store.output(*key.split('/'))
+            assert stored_artifact_sha256(root) == first[name]['sha256']
+            assert {p.relative_to(root).as_posix(): (p.read_bytes(), p.stat().st_mtime_ns)
+                    for p in root.rglob('*.parquet')} == before[key]
+            assert {k: v for k, v in refreshed[name].items() if k != 'upstream'} == {
+                k: v for k, v in first[name].items() if k != 'upstream'}
+            assert set(refreshed[name]['upstream']) == set(first[name]['upstream'])
+        assert composite.refresh_composite_lineage(store, refreshed) == refreshed
+        monkeypatch.setattr(composite, '_materialize_ic_labels', _legacy_ic_labels)
+        legacy = build_composite_factors(store, config_root=config_root)
+        for name in names.values():
+            assert legacy[name]['sha256'] == first[name]['sha256'], name
+        missing = store.output('l3', 'forward_return', 'manifest.json')
+        missing.unlink()
+        with pytest.raises(FileNotFoundError):
+            composite.refresh_composite_lineage(store, legacy)

@@ -34,11 +34,13 @@ historical_status:
   name_source: namechange
   st_name_rule: name_contains_st
   star_st_name_rule: name_contains_star_st
+  # 退市整理期简称加"退市"前缀或"退"后缀（交易所规则），按历史名称区间判定。
+  delisting_period_name_rule: name_prefix_tuishi_or_suffix_tui
   interval_semantics: closed_start_closed_end
   overlap_policy: agreed_value_else_null_ambiguous
   uncovered_policy: null_with_uncovered_status
 
-# Stage 2 Step 2 reference-data ingestion (core.reference.membership): raw
+# Membership reference-data ingestion (core.reference.membership): raw
 # passthrough/validation of index_member_all and index_weight, mirroring the
 # financial/market builders' split between raw ingestion (here) and business
 # derivation (core.industry/core.benchmark, which must never call Store.raw()).
@@ -46,7 +48,7 @@ reference_membership:
   index_member_key: [ts_code, l1_code, in_date]
   index_weight_key: [index_code, con_code, trade_date]
 
-# Stage 2 Step 4 reference-data ingestion (core.reference.market): raw
+# Market reference-data ingestion (core.reference.market): raw
 # passthrough/validation of index_daily for the official-benchmark calibration.
 reference_market:
   index_daily_key: [ts_code, trade_date]
@@ -102,8 +104,8 @@ capabilities:
     status: active
     reason: namechange按股票提供带生效区间的完整历史名称，daily_stock_state.historical_name按交易日输出适用名称；区间语义为[start_date,end_date]双端包含，end_date为空表示至今。
   historical_delisting_period:
-    status: deferred
-    reason: stock_basic仅有list_date/delist_date，缺少退市整理期起止日期，不能从退市日期倒推；is_delisting_period保持有类型NULL。
+    status: active
+    reason: 退市整理期按namechange历史简称判定（"退市"前缀或"退"后缀，交易所整理期更名规则），与ST同源、同区间语义；不从delist_date倒推。名称区间空洞或重叠冲突时is_delisting_period保持NULL；排除ST的股票池同时排除退市整理期。
   exact_listing_age_before_calendar:
     status: deferred
     reason: SSE日历现覆盖20180101至20260911；早于20180102上市股票的精确上市交易日数仍缺原始日历，不得把覆盖起点当成上市日或编造精确值。已补充listing_natural_days（自然日口径）与estimated_listing_trade_days（natural/365.25*252估算口径）作为明确标注的替代字段。

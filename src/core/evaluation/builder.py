@@ -8,7 +8,7 @@ of IC/rank/performance semantics to drift away from the hand calculations.
 Output:
   factor_ic_daily         full and cap/index segment daily IC/RankIC.
   factor_quantile_return  non-overlapping rebalance groups, all h offsets,
-                          one-way outgoing turnover and both sample modes.
+                          one-way outgoing turnover and configured sample modes.
   factor_summary          IC/ICIR/NW-t plus offset-averaged group and
                           long-short performance, full/year/in-out/cap/index.
   factor_trial_log        append-only research record (core.evaluation.trial).
@@ -24,7 +24,7 @@ import math
 import numpy as np
 import pyarrow as pa
 
-from core.config.settings import load_settings
+from core.config.settings import evaluation_sample_modes, load_settings
 from core.data.store import date_sql, qs
 from core.evaluation.ops import (one_way_turnover, pearson, performance_metrics,
                                  quantile_group_ids, rank_ic, summarize_ic)
@@ -74,11 +74,15 @@ _SUMMARY_DOUBLES = [
     "long_short_breakeven_cost",
 ] + [f"{prefix}_{metric}" for prefix in ("group1", "long_short")
      for metric in _PERFORMANCE_METRICS]
+# Long-only excess over the equal-weighted mean of that day's valid sample (all
+# groups together), per non-overlapping path, then averaged across offsets.
+_EXCESS_METRICS = ["annualized_return", "sharpe", "max_drawdown"]
+_SUMMARY_DOUBLES += [f"group1_excess_{metric}" for metric in _EXCESS_METRICS]
 
 
 def _quantile_period_rows(table_name, in_sample_end):
     ids = ", ".join(_SUMMARY_IDS[:-1])
-    values = "trade_date, rebalance_offset, group_id, group_count, ret, turnover"
+    values = "trade_date, rebalance_offset, group_id, group_count, ret, n, turnover"
     split = f"CASE WHEN trade_date <= {date_sql(qs(in_sample_end))} THEN 'in_sample' ELSE 'out_of_sample' END"
     return f"""
         SELECT {ids}, 'full' AS period_id, {values} FROM {table_name} WHERE segment_id='full'
@@ -155,6 +159,19 @@ def _add_quantile_summary(row, offset_rows, monotonicity_rows, annualization_day
         if long_turnover is not None and short_turnover is not None:
             long_short_turnovers.append(long_turnover + short_turnover)
         group_counts.append(_mean(offset_row["group_counts"]))
+    excess_paths = []
+    for offset_row in sorted(offset_rows, key=lambda item: item["rebalance_offset"]):
+        universe = offset_row.get("universe_returns")
+        if universe is None or any(value is None for value in universe):
+            excess_paths = []
+            break
+        excess_paths.append((offset_row["dates"],
+                             np.asarray(offset_row["long_returns"], dtype=np.float64)
+                             - np.asarray(universe, dtype=np.float64)))
+    if excess_paths:
+        excess = _performance_summary(excess_paths, periods_per_year)
+        for metric in _EXCESS_METRICS:
+            row[f"group1_excess_{metric}"] = excess[metric]
     long_performance = _performance_summary(long_paths, periods_per_year)
     long_short_performance = _performance_summary(long_short_paths, periods_per_year)
     for metric, value in long_performance.items():
@@ -228,7 +245,9 @@ def _build_summary(store, research, autocorrelations):
                    max(CASE WHEN group_id=group_count THEN ret END) AS short_ret,
                    max(CASE WHEN group_id=1 THEN turnover END) AS long_turnover,
                    max(CASE WHEN group_id=group_count THEN turnover END) AS short_turnover,
-                   max(group_count) AS group_count
+                   max(group_count) AS group_count,
+                   sum(CASE WHEN ret IS NOT NULL THEN CAST(n AS DOUBLE) * ret END)
+                       / nullif(sum(CASE WHEN ret IS NOT NULL THEN n END), 0) AS universe_ret
             FROM ({quantile_periods})
             GROUP BY {order}, rebalance_offset, trade_date
         )
@@ -238,7 +257,8 @@ def _build_summary(store, research, autocorrelations):
                list(short_ret ORDER BY trade_date) AS short_returns,
                list(long_turnover ORDER BY trade_date) AS long_turnovers,
                list(short_turnover ORDER BY trade_date) AS short_turnovers,
-               list(group_count ORDER BY trade_date) AS group_counts
+               list(group_count ORDER BY trade_date) AS group_counts,
+               list(universe_ret ORDER BY trade_date) AS universe_returns
         FROM daily GROUP BY {order}, rebalance_offset ORDER BY {order}, rebalance_offset
     """
     offsets = defaultdict(list)
@@ -278,10 +298,44 @@ def _summary_frame(rows):
         schema=schema)
 
 
+def _materialize_evaluation_inputs(store, processed, market_cap, labels, index_members,
+                                   horizons, index_codes, start, end):
+    """Scan shared inputs once; unique published label keys make MAX a pivot only."""
+    window = date_window(store, start, end, "trade_date")
+    label_ids = ", ".join(qs(f"ret_o2o_{h}") for h in horizons)
+    label_columns = ", ".join(
+        f"max(ret) FILTER (WHERE label_id={qs(f'ret_o2o_{h}')}) AS ret_{h}, "
+        f"max(entry_open_at_up_limit) FILTER (WHERE label_id={qs(f'ret_o2o_{h}')}) AS limit_{h}"
+        for h in horizons)
+    member_columns = ", ".join(
+        f"bool_or(index_code={qs(code)}) AS member_{segment}"
+        for segment, code in index_codes.items())
+    membership_cte = (f", members AS (SELECT trade_date, con_code AS ts_code, {member_columns} "
+                      f"FROM {index_members} WHERE {window} GROUP BY trade_date, con_code)"
+                      if index_codes else "")
+    projections = ["k.trade_date", "k.ts_code", "mv.value AS log_circ_mv"]
+    projections.extend(f"l.ret_{h}, l.limit_{h}" for h in horizons)
+    projections.extend(f"coalesce(m.member_{segment}, FALSE) AS member_{segment}"
+                       for segment in index_codes)
+    store.db.execute(f"""CREATE OR REPLACE TEMP TABLE evaluation_inputs AS
+        WITH keys AS (SELECT DISTINCT trade_date, ts_code FROM {processed} WHERE {window}),
+        labels AS (SELECT trade_date, ts_code, {label_columns} FROM {labels}
+                   WHERE {window} AND label_id IN ({label_ids}) GROUP BY trade_date, ts_code)
+        {membership_cte}
+        SELECT {', '.join(projections)} FROM keys k
+        LEFT JOIN labels l USING (trade_date, ts_code)
+        LEFT JOIN (SELECT trade_date, ts_code, value FROM {market_cap}
+                   WHERE factor_id='log_circ_mv' AND {window}) mv USING (trade_date, ts_code)
+        {'LEFT JOIN members m USING (trade_date, ts_code)' if index_codes else ''}
+    """)
+    return "evaluation_inputs"
+
+
 def evaluate_factors(store, start=None, end=None, factor_ids=None, process_ids=None,
                      horizons=None, include_out_of_sample=False, config_root=None,
                      merge_existing=False, market_cap_relation=None, custom_universe_id=None) -> dict:
     research = load_settings("factor_research.yaml", config_root)
+    sample_modes = evaluation_sample_modes(research)
     engine = research["engine"]
     store.db.execute(f"SET memory_limit={qs(engine['memory_limit'])}")
     store.db.execute(f"SET threads={int(engine['threads'])}")
@@ -320,7 +374,7 @@ def evaluate_factors(store, start=None, end=None, factor_ids=None, process_ids=N
         if not merge_existing:
             return f"SELECT * FROM {temp_table}"
         return (f"(SELECT * FROM {existing[name]} WHERE factor_id NOT IN ({excluded})) "
-                f"UNION ALL SELECT * FROM {temp_table}")
+                f"UNION ALL BY NAME SELECT * FROM {temp_table}")
 
     store.db.execute("""CREATE OR REPLACE TEMP TABLE evaluation_ic(
         trade_date DATE, factor_id VARCHAR, universe_id VARCHAR, process_id VARCHAR,
@@ -342,16 +396,11 @@ def evaluate_factors(store, start=None, end=None, factor_ids=None, process_ids=N
     index_members = store.output_relation("l3", "daily_index_member")
     index_codes = {item["benchmark_id"]: item["index_code"]
                    for item in research["benchmark"]["index_universes"]}
-    label_joins = []
-    for h in horizons:
-        label_joins.append(f"""LEFT JOIN (SELECT trade_date, ts_code, ret, entry_open_at_up_limit
-            FROM {labels} WHERE label_id='ret_o2o_{h}') l{h}
-            ON l{h}.trade_date=p.trade_date AND l{h}.ts_code=p.ts_code""")
-    index_joins = []
-    for segment_id, index_code in index_codes.items():
-        index_joins.append(f"""LEFT JOIN (SELECT DISTINCT trade_date, con_code AS ts_code
-            FROM {index_members} WHERE index_code='{index_code}') {segment_id}
-            ON {segment_id}.trade_date=p.trade_date AND {segment_id}.ts_code=p.ts_code""")
+    inputs = _materialize_evaluation_inputs(
+        store, processed, market_cap, labels, index_members, horizons, index_codes, start, end)
+    input_columns = ["e.log_circ_mv"]
+    input_columns.extend(f"e.ret_{h}, e.limit_{h}" for h in horizons)
+    input_columns.extend(f"e.member_{segment}" for segment in index_codes)
 
     for universe_id in universes:
         for factor_id in selected:
@@ -363,17 +412,12 @@ def evaluate_factors(store, start=None, end=None, factor_ids=None, process_ids=N
                 autocorr_values = []
                 previous_members = {}
                 query = f"""
-                    SELECT p.trade_date, p.ts_code, c.trade_index, p.value, mv.value AS log_circ_mv,
-                           {', '.join(f'l{h}.ret AS ret_{h}, l{h}.entry_open_at_up_limit AS limit_{h}' for h in horizons)},
-                           {', '.join(f'({segment_id}.ts_code IS NOT NULL) AS member_{segment_id}' for segment_id in index_codes)}
+                    SELECT p.trade_date, p.ts_code, c.trade_index, p.value,
+                           {', '.join(input_columns)}
                     FROM (SELECT * FROM {processed} WHERE factor_id={qs(factor_id)}
                           AND process_id={qs(process_id)} AND universe_id={qs(universe_id)}) p
                     JOIN {calendar} c ON c.trade_date=p.trade_date
-                    LEFT JOIN (SELECT trade_date, ts_code, value FROM {market_cap}
-                               WHERE factor_id='log_circ_mv') mv
-                      ON mv.trade_date=p.trade_date AND mv.ts_code=p.ts_code
-                    {' '.join(label_joins)}
-                    {' '.join(index_joins)}
+                    LEFT JOIN {inputs} e ON e.trade_date=p.trade_date AND e.ts_code=p.ts_code
                     WHERE {date_window(store, start, end, 'p.trade_date')}
                     ORDER BY p.trade_date, p.ts_code
                 """
@@ -420,7 +464,7 @@ def evaluate_factors(store, start=None, end=None, factor_ids=None, process_ids=N
                     for h in horizons:
                         ret_all = returns[h][lo:hi]
                         limit_all = limits[h][lo:hi]
-                        for sample_mode in ("theoretical", "tradable"):
+                        for sample_mode in sample_modes:
                             base_valid = ~np.isnan(ret_all)
                             if sample_mode == "tradable":
                                 base_valid &= np.array([flag is not True for flag in limit_all])
@@ -471,6 +515,7 @@ def evaluate_factors(store, start=None, end=None, factor_ids=None, process_ids=N
                 autocorrelations[(universe_id, factor_id, process_id)] = (
                     float(np.mean(autocorr_values)) if autocorr_values else None)
                 del table
+    store.db.execute(f"DROP TABLE {inputs}")
     _flush(store, "evaluation_ic", ic_buffer,
            ["trade_date", "factor_id", "universe_id", "process_id", "label_id",
             "sample_mode", "segment_id", "n", "ic", "rank_ic", "exclusion_reason"])

@@ -140,14 +140,14 @@ def quarterly_yoy_factor(store, factor_id, metric, start=None, end=None, input_e
     current_metric_daily(store, view, view + "_versions")
     return _result(store, factor_id, f"""
         SELECT cur.trade_date, cur.ts_code, '{factor_id}' AS factor_id,
-               cur.value/prev.value-1 AS value
+               (cur.value-prev.value)/abs(prev.value) AS value
         FROM {view} cur
         LEFT JOIN {view}_versions prev
           ON prev.trade_date=cur.trade_date AND prev.ts_code=cur.ts_code
          AND prev.end_date=cur.end_date-INTERVAL 1 YEAR
         WHERE cur.status='available' AND prev.status='available'
           AND cur.value IS NOT NULL AND prev.value IS NOT NULL AND prev.value<>0
-          AND isfinite(cur.value/prev.value-1)
+          AND isfinite((cur.value-prev.value)/abs(prev.value))
     """)
 
 
@@ -160,6 +160,6 @@ def ttm_balance_factor(store, factor_id, field, start=None, end=None, input_end=
         FROM {current} m JOIN factor_plugin_balance_current b
           ON b.trade_date=m.trade_date AND b.ts_code=m.ts_code
         WHERE m.status='available' AND m.value IS NOT NULL
-          AND b.{field} IS NOT NULL AND b.{field}<>0
+          AND b.{field} IS NOT NULL AND b.{field}>0
           AND isfinite(m.value/b.{field})
     """)

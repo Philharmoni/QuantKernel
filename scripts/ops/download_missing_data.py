@@ -32,10 +32,10 @@ Stage 1 因原始数据表缺失而挂起的能力（历史验收见 docs/STAGE1
 用法
 ----
     export TUSHARE_TOKEN=<你的token>
-    python scripts/download_missing_data.py all
-    python scripts/download_missing_data.py calendar
-    python scripts/download_missing_data.py namechange
-    python scripts/download_missing_data.py stk_limit --sleep 0.35
+    python scripts/ops/download_missing_data.py all
+    python scripts/ops/download_missing_data.py calendar
+    python scripts/ops/download_missing_data.py namechange
+    python scripts/ops/download_missing_data.py stk_limit --sleep 0.35
 
 数据根目录默认取仓库下的 `data/`，可用 `--data-root` 覆盖。
 """
@@ -54,7 +54,7 @@ from pathlib import Path
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-REPO_ROOT = Path(__file__).resolve().parents[1]
+REPO_ROOT = Path(__file__).resolve().parents[2]
 DATA_ROOT = REPO_ROOT / 'data'
 API_URL = 'https://api.tushare.pro'
 COMPRESSION = 'snappy'

@@ -178,6 +178,33 @@ def test_label_output_key_uniqueness_and_listed_at_t_scope(built_store, expected
     assert label_ids == {f"ret_{family}_{h}" for family in ("o2o", "c2c") for h in HORIZONS}
 
 
+def test_label_flags_are_fixed_without_configuration_read(built_store, monkeypatch):
+    from core.config.settings import load_settings
+
+    store = built_store
+    research = load_settings("factor_research.yaml")
+    research["labels"].pop("exception_flags")
+    monkeypatch.setattr("core.label.forward.load_settings", lambda *args: research)
+    relation = store.output_relation("l3", "forward_return")
+    expected = store.rows(f"SELECT * FROM {relation} ORDER BY ALL")
+    build_forward_return(store)
+    assert store.rows(f"SELECT * FROM {relation} ORDER BY ALL") == expected
+
+
+@pytest.mark.parametrize("key,value", [
+    ("horizons", []), ("horizons", [True]), ("horizons", [0]),
+    ("max_exit_delay_trading_days", True), ("max_exit_delay_trading_days", -1),
+])
+def test_label_tunable_parameters_still_reject_invalid_values(monkeypatch, key, value):
+    from core.config.settings import load_settings
+
+    research = load_settings("factor_research.yaml")
+    research["labels"][key] = value
+    monkeypatch.setattr("core.label.forward.load_settings", lambda *args: research)
+    with pytest.raises(ValueError, match=key):
+        build_forward_return(None)
+
+
 def test_label_module_isolation_guards():
     assert check_no_raw_access() == []
     assert check_factor_label_isolation() == []

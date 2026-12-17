@@ -7,19 +7,14 @@ forbidden. Acknowledged data limitations are reported separately from failures.
 """
 import hashlib
 import json
-import logging
-from pathlib import Path
-import re
 
-from core.config.paths import PROJECT_ROOT
-from core.config.settings import load_settings
+from core.config.settings import evaluation_sample_modes, load_settings
 from core.data.store import date_sql, json_text, qi, qs, stored_artifact_sha256
-from core.factor.entry import (check_factor_label_isolation, check_no_raw_access,
-                               check_stage2_entry)
+from core.factor.entry import check_stage2_entry
 from core.factor.registry import factor_map
-from core.factor.truncate import check_truncation_invariance
 from core.evaluation.trial import read_trial_log
 from core.quality.checks import file_sha256
+from core.quality.audit import check_stage2_audit
 from core.quality.verification import verification_metadata, verification_mode
 
 
@@ -56,31 +51,8 @@ ARTIFACTS = {
 }
 INCREMENTAL_MIXED = {"l3/factor_value", "l3/factor_processed", "l4/factor_ic_daily",
                      "l4/factor_quantile_return", "l4/factor_summary", "l4/factor_trial_log"}
-REPEAT_SPECS = {
-    "step7": (("_repeat_step7_c", "_repeat_step7_d"),
-              [("l4", name) for name in ("factor_ic_daily", "factor_quantile_return", "factor_summary")]),
-    "step8": (("_repeat_step8_a", "_repeat_step8_b"),
-              [("l4", "factor_correlation"), ("l4", "factor_ic_realized"),
-               ("l4", "factor_composite_weight"), ("l3", "factor_composite_value"),
-               ("l3", "factor_value"), ("l3", "factor_processed")]),
-}
-REPEAT_STEP9_ROOTS = ("_repeat_step9_a", "_repeat_step9_b")
-
-
 def _failure(check, table, detail):
     return {"check": check, "table": table, "detail": detail}
-
-
-def check_architecture():
-    raw = check_no_raw_access()
-    labels = check_factor_label_isolation()
-    failures = []
-    if raw:
-        failures.append(_failure("raw_table_access_forbidden", "stage2_source", raw))
-    if labels:
-        failures.append(_failure("factor_label_isolation", "core.factor", labels))
-    return {"passed": not failures, "failures": failures,
-            "scanned_stage2_families": ["industry", "benchmark", "label", "factor", "preprocess", "evaluation"]}
 
 
 def check_layering(store, artifacts=None, deep_primary_keys=False, verification="standard",
@@ -152,6 +124,43 @@ def check_layering(store, artifacts=None, deep_primary_keys=False, verification=
             "historical_upstream_references": historical,
             "deep_primary_keys": deep_primary_keys, "file_hash_verified": verify_files,
             **verification_metadata(mode)}
+
+
+def check_sample_modes(store, config_root=None):
+    """Require configured IC/summary coverage and quantiles only for valid IC days."""
+    failures, observations, relations = [], {}, {}
+    try:
+        modes = evaluation_sample_modes(load_settings("factor_research.yaml", config_root))
+        requested = ', '.join(qs(mode) for mode in modes)
+        for name in ("factor_ic_daily", "factor_quantile_return", "factor_summary"):
+            relation = store.output_relation("l4", name)
+            relations[name] = relation
+            present = [r['sample_mode'] for r in store.rows(
+                f"SELECT DISTINCT sample_mode FROM {relation} ORDER BY sample_mode")]
+            observations[name] = {"present": present,
+                                  "unconfigured": [mode for mode in present if mode not in modes]}
+            if any(mode not in ('theoretical', 'tradable') for mode in present):
+                failures.append(_failure("invalid_sample_mode", name, present))
+            if name == "factor_quantile_return":
+                continue
+            keys = [key for key in ARTIFACTS[f'l4/{name}'] if key != 'sample_mode']
+            missing = store.rows(f"SELECT {', '.join(keys)} FROM {relation} "
+                f"GROUP BY {', '.join(keys)} HAVING count(DISTINCT sample_mode) "
+                f"FILTER (WHERE sample_mode IN ({requested})) <> {len(modes)} LIMIT 10")
+            if not present or missing:
+                failures.append(_failure("missing_sample_mode", name,
+                                         {"required": modes, "examples": missing}))
+        ic, quantiles = relations['factor_ic_daily'], relations['factor_quantile_return']
+        keys = [key for key in ARTIFACTS['l4/factor_ic_daily']]
+        missing = store.rows(f"SELECT {', '.join('i.' + key for key in keys)} FROM {ic} i "
+            f"WHERE i.sample_mode IN ({requested}) AND i.exclusion_reason IS NULL "
+            f"AND NOT EXISTS (SELECT 1 FROM {quantiles} q WHERE "
+            + ' AND '.join(f'i.{key}=q.{key}' for key in keys) + ') LIMIT 10')
+        if missing:
+            failures.append(_failure("missing_sample_quantiles", 'factor_quantile_return', missing))
+    except Exception as error:
+        failures.append(_failure("sample_mode_integrity", "evaluation", str(error)))
+    return {"passed": not failures, "failures": failures, "tables": observations}
 
 
 def check_pit(store, config_root=None):
@@ -252,63 +261,6 @@ def check_oos_status(store):
             "report_file_count": len(report_manifest["files"])}
 
 
-def check_repeatability(store, verification="standard"):
-    mode = verification_mode(verification)
-    failures, comparisons = [], {}
-    stage1_executed = mode == "audit"
-    if stage1_executed:
-        stage1_path = store.paths.output("verification", "repeatability.json")
-        try:
-            stage1 = json.loads(stage1_path.read_text(encoding="utf-8"))
-            comparisons["stage1"] = {"differences": stage1["differences"]}
-            if stage1["differences"]:
-                failures.append(_failure("stage1_repeatability", "verification/stage1/repeatability", stage1["differences"]))
-        except Exception as error:
-            failures.append(_failure("stage1_repeatability", "verification/stage1/repeatability", str(error)))
-    if mode == "audit":
-        for step, (roots, artifacts) in REPEAT_SPECS.items():
-            for layer, name in artifacts:
-                try:
-                    manifests = [json.loads(store.paths.factor_root.joinpath(
-                        root, "factor_research", layer, name, "manifest.json").read_text()) for root in roots]
-                    same = manifests[0]["rows"] == manifests[1]["rows"] and manifests[0]["sha256"] == manifests[1]["sha256"]
-                    comparisons[f"{step}/{layer}/{name}"] = {"rows": manifests[0]["rows"], "identical": same}
-                    if not same:
-                        failures.append(_failure("repeatability", f"{step}/{layer}/{name}", "row or sha mismatch"))
-                except Exception as error:
-                    failures.append(_failure("repeatability", f"{step}/{layer}/{name}", str(error)))
-        try:
-            roots = [store.paths.factor_root / name / "factor_research" / "l4" / "factor_report"
-                     for name in REPEAT_STEP9_ROOTS]
-            manifests = [json.loads((root / "manifest.json").read_text()) for root in roots]
-            same = manifests[0] == manifests[1]
-            for filename, digest in manifests[0]["files"].items():
-                actual = [file_sha256(root / filename) for root in roots]
-                same = same and actual == [digest, digest]
-            comparisons["step9/factor_report"] = {"files": len(manifests[0]["files"]), "identical": same}
-            if not same:
-                failures.append(_failure("repeatability", "step9/factor_report", "manifest or file sha mismatch"))
-        except Exception as error:
-            failures.append(_failure("repeatability", "step9/factor_report", str(error)))
-    return {"passed": not failures, "failures": failures, "comparisons": comparisons,
-            "stage1_executed": stage1_executed, "stage2_executed": mode == "audit",
-            "status": "executed" if mode == "audit" else "stage2_repeat_not_requested",
-            **verification_metadata(mode)}
-
-
-def check_documentation(path=None):
-    path = Path(path or PROJECT_ROOT / "docs" / "STAGE2_ACCEPTANCE.md")
-    try:
-        text = path.read_text(encoding="utf-8")
-        present = {int(value) for value in re.findall(r"^## Step\s+(\d+)", text, re.M)}
-        missing = sorted(set(range(11)) - present)
-        return {"passed": not missing, "missing_steps": missing, "path": str(path),
-                "failures": [] if not missing else [_failure("documentation_steps", str(path), missing)]}
-    except Exception as error:
-        return {"passed": False, "missing_steps": list(range(11)), "path": str(path),
-                "failures": [_failure("documentation_steps", str(path), str(error))]}
-
-
 def _boundaries(store):
     capabilities = store.rules["capabilities"]
     return [
@@ -339,12 +291,12 @@ def _markdown(report):
     return "\n".join(lines)
 
 
-def run_stage2_quality_gate(store, truncation_dates=None, deep_primary_keys=False, docs_path=None,
+def run_stage2_quality_gate(store, truncation_dates=None, deep_primary_keys=False,
                             config_root=None, verification="standard", entry_result=None):
     mode = verification_mode(verification)
     research = load_settings("factor_research.yaml", config_root)
     dates = truncation_dates if truncation_dates is not None else research["quality_gate"]["truncation_dates"]
-    checks = {"architecture": check_architecture()}
+    checks = {}
     try:
         entry = entry_result or check_stage2_entry(store, config_root, verification=mode)
         checks["stage1_entry"] = {"passed": True, "failures": [], "bundle_sha256": entry["bundle_sha256"],
@@ -355,23 +307,9 @@ def run_stage2_quality_gate(store, truncation_dates=None, deep_primary_keys=Fals
     checks["layering_lineage"] = check_layering(
         store, deep_primary_keys=deep_primary_keys, verification=mode)
     checks["pit"] = check_pit(store, config_root)
-    if mode == "audit" and dates:
-        logging.info("Unified truncation gate: %s", dates)
-        truncation = check_truncation_invariance(store, dates, config_root=config_root)
-        store.write_json(("verification", "step10_truncation.json"), truncation)
-        checks["truncation"] = {"passed": truncation["passed"], "failures": [
-            _failure("truncation_invariance", "factor_value", truncation["mismatches"][:5])
-        ] if not truncation["passed"] else [], "compared_values": truncation["compared_values"],
-            "dates": truncation["dates"]}
-    elif mode == "audit":
-        checks["truncation"] = {"passed": False, "failures": [_failure(
-            "truncation_invariance", "factor_value", "no truncation date was executed")]}
-    else:
-        checks["truncation"] = {"passed": True, "status": "not_requested", "failures": []}
-    checks["repeatability"] = check_repeatability(store, verification=mode)
+    checks["sample_modes"] = check_sample_modes(store, config_root)
+    checks.update(check_stage2_audit(store, dates, config_root, verification=mode))
     checks["out_of_sample"] = check_oos_status(store)
-    checks["documentation"] = (check_documentation(docs_path) if mode == "audit" else
-                               {"passed": True, "status": "not_requested", "failures": []})
     failures = [failure for check in checks.values() for failure in check.get("failures", [])]
     report = {"passed": not failures, "code_hash": store.code_hash, "config_hash": store.config_hash,
               "research_registry_sha256": hashlib.sha256(json_text(

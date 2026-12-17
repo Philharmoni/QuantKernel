@@ -1,4 +1,5 @@
 """Step 8 full-source conservation and strictly delayed availability gate."""
+import argparse
 import json
 
 import _bootstrap  # noqa: F401
@@ -40,5 +41,6 @@ def check(store):
 
 
 if __name__ == '__main__':
+    argparse.ArgumentParser(description=__doc__).parse_args()
     with Store() as store:
         print(json.dumps(check(store), ensure_ascii=False, indent=2))

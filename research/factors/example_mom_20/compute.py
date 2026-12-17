@@ -16,28 +16,25 @@
 
 SPEC 说明
 ---------
-尚未进入正式注册表的新因子必须在源码中提供完整 SPEC。它是程序读取的 Python 字典，
-用于实验校验、评价、报告和入库。factor_id 必须与源码目录名一致。
+尚未进入正式注册表的新因子必须在源码中提供 SPEC。使用 make_spec() 只需填写业务元数据，
+version、valid_from 和通用 PIT 说明会自动补全。factor_id 必须与源码目录名一致。
 
-SPEC 中的 formula 和 pit 是说明文本，不会被当成计算代码执行；真正的公式由 compute()
-实现。修改公式时，应同步更新 compute()、formula、版本和相关 PIT 说明。
+description 和 pit 是说明文本，不会被当成计算代码执行；真正的公式由 compute() 实现。
+修改公式时，应同步更新 compute()、description、版本和相关 PIT 说明。
 """
-from core.factor.compute import momentum_factor
+from core.factor.api import factor_result, make_spec, output_frame
 
 
-SPEC = {
-    "factor_id": "example_mom_20",
-    "version": 1,
-    "category": "momentum",
-    "inputs": {"table": "daily_adjusted_price", "fields": ["adjusted_close"]},
-    "formula": "adjusted_close(T) / adjusted_close(T-lookback) - 1; default lookback=20",
-    "lookback": 20,
-    "min_periods": "exact_endpoints",
-    "expected_direction": 1,  # 1=预期正向，-1=预期反向，0=暂不预设方向。
-    "unit": "ratio",
-    "valid_from": "20180601",
-    "pit": "Only adjusted_close observed at the two exact trading-day endpoints is used.",
-}
+SPEC = make_spec(
+    factor_id="example_mom_20",
+    category="momentum",
+    inputs={"daily_adjusted_price": ["adjusted_close"], "daily_calendar": ["trade_index"]},
+    description="adjusted_close(T) / adjusted_close(T-lookback) - 1; default lookback=20",
+    lookback=20,
+    min_periods="exact_endpoints",
+    direction=1,  # 1=预期正向，-1=预期反向，0=暂不预设方向。
+    pit="Only adjusted_close observed at the two exact trading-day endpoints is used.",
+)
 
 
 def compute(store, start=None, end=None, input_end=None, spec=None, params=None):
@@ -45,8 +42,8 @@ def compute(store, start=None, end=None, input_end=None, spec=None, params=None)
 
     参数：
         store: 已连接正式上游产物的 Store，不直接读取 raw 表。
-        start, end: 输出日期闭区间，继续传给底层计算函数。
-        input_end: 截断重算的数据截止日期，不能忽略，否则可能引入未来数据。
+        start, end: 输出日期闭区间，由 factor_result() 在计算后应用。
+        input_end: 所有输入的硬截止日，加载行情和日历时都必须传入。
         spec: 当前模块的 SPEC，或已入库因子的注册信息。
         params: 命令行 --param key=value 形成的字典；只有主动读取才会影响计算。
 
@@ -61,5 +58,20 @@ def compute(store, start=None, end=None, input_end=None, spec=None, params=None)
     lookback = int(options.get("lookback", SPEC["lookback"]))
     if lookback < 1:
         raise ValueError("lookback must be a positive integer")
-    return momentum_factor(store, SPEC["factor_id"], lookback=lookback,
-                           start=start, end=end, input_end=input_end)
+
+    # 加载全部所需历史，start 只限制最终输出，避免样本期初缺少预热数据。
+    prices = output_frame(
+        store, "l1", "daily_adjusted_price",
+        columns=["trade_date", "ts_code", "adjusted_close"], end=end, input_end=input_end)
+    calendar = output_frame(
+        store, "l1", "daily_calendar",
+        columns=["trade_date", "trade_index"], end=end, input_end=input_end)
+    frame = prices.merge(calendar, on="trade_date", how="inner", validate="many_to_one")
+
+    # 按交易日序号寻找精确的历史端点，不使用会压缩停牌日的 groupby.shift()。
+    frame["base_index"] = frame["trade_index"] - lookback
+    base = frame[["ts_code", "trade_index", "adjusted_close"]].rename(
+        columns={"trade_index": "base_index", "adjusted_close": "base_close"})
+    frame = frame.merge(base, on=["ts_code", "base_index"], how="inner", validate="one_to_one")
+    frame["value"] = frame["adjusted_close"] / frame["base_close"] - 1
+    return factor_result(store, frame, SPEC["factor_id"], start=start, end=end)

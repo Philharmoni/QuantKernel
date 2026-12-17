@@ -59,10 +59,6 @@ def build_factor_processed(store, start=None, end=None, config_root=None, factor
     existing = None
     if merge_existing:
         existing = store.output_relation("l3", "factor_processed")
-    if pre["winsorize_method"] != "median_mad" or pre["standardize"] != "zscore":
-        raise ValueError("preprocessing must remain median_mad + zscore")
-    if pre["winsorize_zero_mad"] != "skip" or pre["missing_policy"] != "no_fill":
-        raise ValueError("preprocessing winsorize_zero_mad/missing_policy changed unexpectedly")
     if pre["industry_policy"] not in ("strict", "backfilled"):
         raise ValueError("preprocessing.industry_policy must be strict or backfilled")
     statuses = research["industry"][f"{pre['industry_policy']}_usable_statuses"]
@@ -157,7 +153,7 @@ def build_factor_processed(store, start=None, end=None, config_root=None, factor
     query = "SELECT * FROM processed_parts"
     if existing:
         excluded = ", ".join(qs(factor_id) for factor_id in selected)
-        query = f"(SELECT * FROM {existing} WHERE factor_id NOT IN ({excluded})) UNION ALL {query}"
+        query = f"(SELECT * FROM {existing} WHERE factor_id NOT IN ({excluded})) UNION ALL BY NAME {query}"
     result = store.publish("l3", "factor_processed", query,
                            ["trade_date", "ts_code", "factor_id", "universe_id", "process_id"],
                            partition_by="factor_id")

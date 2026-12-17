@@ -9,7 +9,7 @@ import sys
 
 def test_saved_run_comparison_checks_required_identity_and_outputs(tmp_path):
     root = Path(__file__).resolve().parents[1]
-    script = root / 'scripts' / 'compare_stage1_runs.py'
+    script = root / 'scripts' / 'ops' / 'compare_stage1_runs.py'
     names = (
         'daily_calendar', 'daily_adjusted_price', 'daily_stock_state', 'daily_trade_status',
         'financial_available', 'quarterly_financial', 'ttm_financial',
@@ -120,3 +120,18 @@ def test_saved_run_comparison_checks_required_identity_and_outputs(tmp_path):
         result, proof = compare_local(dict(local, **{field: invalid}))
         assert result.returncode == 1, result.stderr
         assert any(item['field'] == f'second.{field}' for item in proof['differences'])
+
+
+def test_ops_script_help_is_safe_from_another_directory(tmp_path):
+    root = Path(__file__).resolve().parents[1]
+    names = ('build_l0', 'build_l1', 'build_l2', 'profile_data', 'check_profiles',
+             'check_financial_available', 'compare_raw_inventory', 'capture_local_validation',
+             'download_financial_quarters', 'download_missing_data', 'compare_stage1_runs',
+             'check_stage2_entry')
+    for name in names:
+        script = root / 'scripts' / 'ops' / (name + '.py')
+        result = subprocess.run([sys.executable, str(script), '--help'], cwd=tmp_path,
+                                capture_output=True, text=True)
+        assert result.returncode == 0, (name, result.stderr)
+        assert 'usage:' in result.stdout, name
+    assert not list(tmp_path.iterdir())

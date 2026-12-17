@@ -72,6 +72,63 @@ def test_manual_quarter_and_ttm_oracles_before_and_after_revision(tmp_path, gold
         assert periods[-1] not in earlier or earlier[periods[-1]]["value"] is None
 
 
+def test_quarter_source_periods_have_handwritten_q1_and_q2_q4_lists(tmp_path, golden_root):
+    with Store(Paths(golden_root, tmp_path / "middle")) as store:
+        _build(store)
+        quarters = _metric_rows(store, "quarterly_financial", "20190114")
+        for period, sources, value in [
+            (date(2018, 3, 31), [date(2018, 3, 31)], 10),
+            (date(2018, 6, 30), [date(2018, 3, 31), date(2018, 6, 30)], 17),
+            (date(2018, 9, 30), [date(2018, 6, 30), date(2018, 9, 30)], 28),
+            (date(2018, 12, 31), [date(2018, 9, 30), date(2018, 12, 31)], 45),
+        ]:
+            assert quarters[period]["source_end_dates"] == sources
+            assert quarters[period]["value"] == value
+            assert quarters[period]["status"] == "available"
+
+
+def test_latest_visible_source_record_ids_match_handwritten_period_and_tie_sets(tmp_path, golden_root):
+    raw = _copy_sources(golden_root, tmp_path / "raw")
+
+    def add_weekend_ties(rows):
+        rows.extend([dict(rows[0], ann_date="20181221", f_ann_date="20181221", revenue="11"),
+                     dict(rows[0], ann_date="20181222", f_ann_date="20181222", revenue="12"),
+                     dict(rows[0], ann_date="20181222", f_ann_date="20181222", revenue="13")])
+
+    _change_income(raw, add_weekend_ties)
+    with Store(Paths(raw, tmp_path / "middle")) as store:
+        _build(store)
+        relation = store.output_relation("l1", "financial_available")
+        records = store.rows(f"SELECT record_id,ann_date,end_date,revenue FROM {relation} "
+                             "WHERE source_table='income_vip' AND ts_code='000001.SZ'")
+        # Identify opaque IDs by explicitly chosen raw date/value cases, not by
+        # ranking versions or calling the builder's selection/identity helper.
+        ids = {(r["ann_date"], r["end_date"], float(r["revenue"])): r["record_id"] for r in records}
+        original = ids[(date(2018, 12, 20), date(2018, 3, 31), 10)]
+        intermediate = ids[(date(2018, 12, 21), date(2018, 3, 31), 11)]
+        ties = sorted([ids[(date(2018, 12, 22), date(2018, 3, 31), 12)],
+                       ids[(date(2018, 12, 22), date(2018, 3, 31), 13)]])
+        q2 = ids[(date(2018, 12, 21), date(2018, 6, 30), 25)]
+        old = _metric_rows(store, "quarterly_financial", "20181221")
+        assert old[date(2018, 3, 31)]["source_record_ids"] == [original]
+        assert old[date(2018, 3, 31)]["value"] == 10
+        current = _metric_rows(store, "quarterly_financial", "20181224")
+        assert current[date(2018, 3, 31)]["source_record_ids"] == ties
+        assert current[date(2018, 6, 30)]["source_record_ids"] == sorted(ties + [q2])
+        for period in (date(2018, 3, 31), date(2018, 6, 30)):
+            assert current[period]["value"] is None
+            assert "ambiguous" in current[period]["status"]
+            assert original not in current[period]["source_record_ids"]
+            assert intermediate not in current[period]["source_record_ids"]
+        # Equal non-revenue metrics retain both tied IDs, without inventing a
+        # winner: Q1=10 and Q2=25-10=15 are independent manual amounts.
+        profit = _metric_rows(store, "quarterly_financial", "20181224", metric="n_income_attr_p")
+        assert profit[date(2018, 3, 31)]["source_record_ids"] == ties
+        assert profit[date(2018, 6, 30)]["source_record_ids"] == sorted(ties + [q2])
+        assert profit[date(2018, 3, 31)]["value"] == 10
+        assert profit[date(2018, 6, 30)]["value"] == 15
+
+
 def test_missing_quarter_is_not_substituted_with_an_older_cumulative_value(tmp_path, golden_root):
     with Store(Paths(golden_root, tmp_path / "middle")) as store:
         _build(store)

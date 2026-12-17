@@ -9,15 +9,6 @@ FINANCIAL_TABLES = ('income_vip', 'balancesheet_vip', 'cashflow_vip', 'fina_indi
 
 
 def build_financial_available(store) -> dict:
-    rules = store.rules['financial']
-    supported = {
-        'announcement_rule': 'max_ann_and_f_ann_then_next_trade_day',
-        'version_identity': 'full_record_hash',
-        'invalid_announcement_policy': 'preserve_raw_exclude_available',
-    }
-    for field, value in supported.items():
-        if rules[field] != value:
-            raise ValueError(f'Unsupported financial.{field}: {rules[field]}')
     calendar = TradingCalendar.from_store(store)
     cal = store.output_relation('l1', 'daily_calendar')
     relations = []

@@ -86,11 +86,24 @@ def test_snapshot_content_is_hashed_once_per_bundle_and_never_in_fast(monkeypatc
         assert len(calls) == verified_calls
 
 
-def test_full_stage2_artifacts_are_not_snapshot_proof():
-    contract = load_stage3_contract()["config"]
+def test_full_stage2_artifacts_are_not_snapshot_proof(tmp_path):
+    import json
+    (tmp_path / "configs").mkdir()
+    for name in ("strategy_research.yaml", "strategy_registry.yaml"):
+        (tmp_path / "configs" / name).write_text(Path("configs", name).read_text(encoding="utf-8"),
+                                                 encoding="utf-8")
+    pointer = tmp_path / "strategy_research/inputs/active_input.json"
+    pointer.parent.mkdir(parents=True)
+    pointer.write_text(json.dumps({"version": 1, "bundle_id": "in_sample_rebuilt123"}),
+                       encoding="utf-8")
+    contract = load_stage3_contract(tmp_path)["config"]
     assert contract["permissions"]["no_full_calendar_or_full_file_hash_as_proof"] is True
     assert contract["delivery"]["current_input_status"] == "admitted_physical_snapshot"
-    assert contract["delivery"]["active_input_bundle"] == "in_sample_65efe5cadd765004"
+    assert contract["delivery"]["active_input_bundle"] == "in_sample_rebuilt123"
+    assert contract["delivery"]["input_bundle_manifest"] == (
+        "strategy_research/inputs/in_sample_rebuilt123/manifest.json")
+    assert contract["delivery"]["input_bundle_admission"] == (
+        "strategy_research/inputs/in_sample_rebuilt123/admission.json")
 
 
 def test_snapshot_admission_passes_and_rejects_oos_on_fictional_bundle(tmp_path):

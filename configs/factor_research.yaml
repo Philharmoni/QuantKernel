@@ -1,22 +1,22 @@
 # Stage 2 research conventions. See docs/specs/STAGE2_FACTOR_RESEARCH.md;
-# changing a value here after Step 1 fixtures are written requires a version bump
+# changing a convention pinned by the golden fixtures requires a version bump
 # and a note in docs/STAGE2_ACCEPTANCE.md, not a silent edit.
 version: 1
 
 engine:
   threads: 4
-  # Raised from 2GB during Step 5: the baseline-factor build holds factor_parts
+  # Baseline-factor builds need more than 2GB: they hold factor_parts
   # staging (~100M rows) plus financial as-of expansions; 2GB OOMed.
   # Applies to Stage 2 factor/evaluation builds, not the frozen Stage 1 engine.
   memory_limit: '8GB'
 
-# Section 4.1: factor(T) uses only information available by T's close.
+# PIT timing: factor(T) uses only information available by T's close.
 timing:
   factor_asof: trade_date_close
   financial_asof_field: available_date
-  index_weight_publication_lag_trading_days: 5  # D7, tentative pending confirmation
+  index_weight_publication_lag_trading_days: 5  # conservative lag, pending confirmation
 
-# Step 2: core.industry.pit's daily_industry.industry_pit_status enum and the
+# core.industry.pit's daily_industry.industry_pit_status enum and the
 # two usage policies built on it. See configs/data_middle_layer.yaml
 # capabilities.industry_pit_history for why snapshot_backfilled/unknown are
 # the only statuses index_member_all's current single-snapshot shape can
@@ -26,15 +26,15 @@ industry:
   strict_usable_statuses: [pit_history, snapshot_after_in_date]
   backfilled_usable_statuses: [pit_history, snapshot_after_in_date, snapshot_backfilled]
 
-# Section 4.1/4.2: labels are built and stored independently of factor code.
+# Labels are built and stored independently of factor code.
 labels:
   primary: ret_o2o_h          # T+1 open entry, T+1+h open exit
   reference: ret_c2c_h        # T close to T+h close, upper-bound reference only
   horizons: [1, 5, 10, 20]
   primary_horizons: [5, 20]
   max_exit_delay_trading_days: 60
-  # See plan section 4.2 for the full exception-path table; flags below are the
-  # canonical names produced by core.label and consumed by core.evaluation.
+  # Exception paths are specified in docs/specs/STAGE2_FACTOR_RESEARCH.md;
+  # these canonical flags are produced by core.label and consumed by core.evaluation.
   exception_flags: [entry_blocked, entry_open_at_up_limit, exit_delayed_days, delisted_in_window, beyond_data_end]
 
 sample:
@@ -50,7 +50,7 @@ sample:
   quantiles: 10
   min_quantiles: 5
 
-# Step 4: self-built benchmark daily returns. Members are taken at T, returns
+# Self-built benchmark daily returns. Members are taken at T, returns
 # at T+1 (daily_adjusted_price.ret_1d of the T+1 row, close-to-close adjusted);
 # members whose T+1 ret_1d is NULL are excluded from BOTH the equal-weight mean
 # and the cap-weight denominator (never counted as 0, never forward-filled).
@@ -84,7 +84,7 @@ preprocessing:
   order: [filter, missing, winsorize, standardize, neutralize, standardize]
   missing_policy: no_fill
   # Frozen formula, pinned explicitly (not left implicit in the method name) so
-  # the Step 1 golden fixture's hand-computed expected values are unambiguous:
+  # the golden fixture's hand-computed expected values are unambiguous:
   #   bound = median(x) +/- winsorize_k * MAD(x)
   #   MAD(x) = median(|x - median(x)|)
   # No 1.4826 normal-consistency scaling factor is applied.
@@ -95,8 +95,8 @@ preprocessing:
   winsorize_zero_mad: skip
   standardize: zscore          # (x - mean) / population_std, ddof=0
   neutralize: [industry_dummy, log_circ_mv]
-  # Step 6: processed panels are built per universe; extend this list when the
-  # Step 7 robustness checks need other samples processed as well.
+  # Processed panels are built per universe; extend this list when evaluation
+  # robustness checks need other samples processed as well.
   universes: [all_a_ex_st_ipo120_ex_bj]
   processes:
     - process_id: ws_z                          # main version: winsorize + z-score
@@ -124,11 +124,14 @@ preprocessing:
   quantile_sample_every_n_days: 100
 
 evaluation:
+  # Optional comparison: [theoretical, tradable]; theoretical remains the main mode.
+  sample_modes: [theoretical]
   ic_variants: [ic, rank_ic]
   icir_metric: rank_ic          # ICIR is computed on RankIC only, per user decision
   annualization_days: 252
   risk_free_rate: 0.0
-  newey_west_lag_rule: h_minus_1   # lag = h-1 trading days; h=1 uses the plain t-stat
+  newey_west_lag_rule: two_h   # Bartlett lag = 2h trading days (weight 1-lag/(L+1)); h=1 uses the plain t-stat.
+  # annualized_rank_icir = NW t / sqrt(valid IC days / annualization_days).
   rank_tie_method: average        # average-rank tie handling for RankIC and quantile-edge ranking
   quantile_group_performance: [cumulative_return, annualized_return, sharpe, max_drawdown, calmar, win_rate, profit_loss_ratio]
   long_short_quantiles: [1, -1]    # hold group 1 (best, direction-adjusted), short the last group
@@ -142,7 +145,7 @@ evaluation:
   # Long-short turnover is the sum of the two legs' one-way turnover.
   breakeven_cost: ratio_of_offset_averaged_gross_return_to_one_way_turnover
 
-# Step 8: transparent composites of direction-adjusted ws_z scores. The rolling
+# Transparent composites of direction-adjusted ws_z scores. The rolling
 # trainer uses only theoretical full-sample ret_o2o_5 RankIC observations whose
 # ENTIRE cross-section has max(exit_date) < T, and never uses labels realized
 # after in_sample_end. Signed ICIR weights are normalized by sum(abs(weight)).
@@ -180,7 +183,7 @@ quality_gate:
   bounded_repeat_start: '20240101'
   bounded_repeat_end: '20240331'
 
-# Step 0 admission gate: upstream Stage 1 products that must exist, pass the
+# Stage 2 admission gate: upstream Stage 1 products that must exist, pass the
 # Stage 1 quality report, and match their own manifests before any Stage 2
 # builder runs. Table/layer/key values must stay in sync with
 # core.quality.checks.TABLES (the Stage 1 definition of the nine core products).

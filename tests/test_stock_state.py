@@ -115,7 +115,7 @@ def test_st_status_is_derived_from_namechange_intervals(tmp_path, golden_root):
     assert delisted["historical_state_status"] == "not_listed"
 
 
-def test_delisting_period_and_board_stay_unknown_without_source(tmp_path, golden_root):
+def test_board_stays_unknown_and_delisting_period_follows_name_coverage(tmp_path, golden_root):
     with Store(Paths(golden_root, tmp_path / "middle")) as store:
         build_calendar(store)
         build_stock_state(store)
@@ -123,13 +123,43 @@ def test_delisting_period_and_board_stay_unknown_without_source(tmp_path, golden
         rows = store.rows(f"SELECT * FROM {relation}")
         types = store.columns(relation)
         assert types["is_delisting_period"] == "BOOLEAN"
-        assert all(row["is_delisting_period"] is None for row in rows)
+        for row in rows:
+            covered = row["is_listed"] and row["historical_name"] is not None
+            assert row["is_delisting_period"] is (False if covered else None), row
         assert types["board"] == "VARCHAR"
         assert all(row["board"] is None for row in rows)
         capability = store.rules["capabilities"]["historical_delisting_period"]
-        assert capability["status"] == "deferred"
+        assert capability["status"] == "active"
         assert capability["reason"]
         assert store.rules["capabilities"]["historical_st"]["status"] == "active"
+
+
+def test_delisting_period_is_derived_from_historical_name_only(tmp_path, golden_root):
+    raw = _copy_identity_sources(golden_root, tmp_path / "raw")
+
+    def add_delisting_names(rows):
+        for row in rows:
+            if row["ts_code"] == "600001.SH":
+                row["end_date"] = "20190114"
+        rows.append(dict(ts_code="600001.SH", name="退市样本", start_date="20190115",
+                         end_date="", ann_date="20190115", change_reason="终止上市"))
+        rows.append(dict(ts_code="000003.SZ", name="样本退", start_date="20190121",
+                         end_date="", ann_date="20190121", change_reason="终止上市"))
+
+    _rewrite_namechange(raw, add_delisting_names)
+    rows = _build_state(raw, tmp_path / "middle")
+    indexed = {(row["ts_code"], row["trade_date"]): row for row in rows}
+    assert indexed[("600001.SH", date(2019, 1, 14))]["is_delisting_period"] is False
+    prefix = indexed[("600001.SH", date(2019, 1, 15))]
+    assert prefix["is_delisting_period"] is True
+    assert prefix["is_st"] is False
+    assert prefix["historical_state_status"] == "namechange_derived"
+    assert indexed[("600001.SH", date(2019, 1, 23))]["is_delisting_period"] is None
+    # 000003.SZ keeps its open ordinary interval, so the overlap disagrees.
+    assert indexed[("000003.SZ", date(2019, 1, 18))]["is_delisting_period"] is False
+    overlap = indexed[("000003.SZ", date(2019, 1, 21))]
+    assert overlap["is_delisting_period"] is None
+    assert overlap["is_st"] is False
 
 
 def test_uncovered_and_conflicting_namechange_intervals_stay_unknown(tmp_path, golden_root):
@@ -152,6 +182,26 @@ def test_uncovered_and_conflicting_namechange_intervals_stay_unknown(tmp_path, g
     ambiguous = indexed[("000002.SZ", date(2019, 1, 17))]
     assert ambiguous["is_st"] is None
     assert ambiguous["historical_state_status"] == "namechange_ambiguous"
+
+
+def test_star_st_disagreement_keeps_only_star_flag_unknown(tmp_path, golden_root):
+    raw = _copy_identity_sources(golden_root, tmp_path / "raw")
+    _rewrite_namechange(raw, lambda rows: rows.append(dict(
+        ts_code="000002.SZ", name="*ST overlapping sample", start_date="20190108",
+        end_date="20190109", ann_date="20190108", change_reason="其他")))
+    indexed = {(row["ts_code"], row["trade_date"]): row
+               for row in _build_state(raw, tmp_path / "middle")}
+    # Both names say ST; only one says *ST. Do not discard the agreed ST fact.
+    for day, star, status in [(7, False, "namechange_derived"),
+                              (8, None, "namechange_ambiguous"),
+                              (9, None, "namechange_ambiguous"),
+                              (10, True, "namechange_derived")]:
+        row = indexed[("000002.SZ", date(2019, 1, day))]
+        assert row["is_st"] is True
+        assert row["is_star_st"] is star
+        assert row["is_delisting_period"] is False
+        assert row["historical_state_status"] == status
+        assert row["board"] is None
 
 
 def test_agreeing_overlapping_intervals_derive_the_shared_value(tmp_path, golden_root):

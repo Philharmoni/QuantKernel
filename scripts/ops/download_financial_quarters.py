@@ -35,9 +35,9 @@ balancesheet 可用：字段是 VIP 的子集（85/94 列，缺 9 个扩展列�
 用法
 ----
     export TUSHARE_TOKEN=<你的token>
-    python scripts/download_financial_quarters.py            # 全量（可续跑）
-    python scripts/download_financial_quarters.py --limit 20 # 试跑前 20 只
-    python scripts/download_financial_quarters.py --finalize-only
+    python scripts/ops/download_financial_quarters.py            # 全量（可续跑）
+    python scripts/ops/download_financial_quarters.py --limit 20 # 试跑前 20 只
+    python scripts/ops/download_financial_quarters.py --finalize-only
 
 暂存与断点：verification/stage1/tmp/financial_backfill/（可随时中断重跑）。
 """
@@ -57,7 +57,7 @@ import duckdb
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-REPO_ROOT = Path(__file__).resolve().parents[1]
+REPO_ROOT = Path(__file__).resolve().parents[2]
 DATA_ROOT = REPO_ROOT / 'data'
 STAGING = REPO_ROOT / 'verification' / 'stage1' / 'tmp' / 'financial_backfill'
 API_URL = 'https://api.tushare.pro'

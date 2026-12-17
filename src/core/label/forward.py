@@ -179,9 +179,6 @@ def build_forward_return(store, start=None, end=None, config_root=None) -> dict:
     max_delay = labels["max_exit_delay_trading_days"]
     if not isinstance(max_delay, int) or isinstance(max_delay, bool) or max_delay < 0:
         raise ValueError("factor_research.yaml labels.max_exit_delay_trading_days must be a nonnegative integer")
-    if labels["exception_flags"] != ["entry_blocked", "entry_open_at_up_limit", "exit_delayed_days",
-                                     "delisted_in_window", "beyond_data_end"]:
-        raise ValueError("factor_research.yaml labels.exception_flags has an unexpected value")
 
     states = store.output_relation("l1", "daily_stock_state")
     prices = store.output_relation("l1", "daily_adjusted_price")

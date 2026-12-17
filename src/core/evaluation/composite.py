@@ -110,6 +110,13 @@ def _flush(store, table_name, buffer, columns):
     buffer.clear()
 
 
+def _materialize_ic_labels(store, labels, label_id, start, end):
+    store.db.execute(f"""CREATE OR REPLACE TEMP TABLE composite_labels AS
+        SELECT trade_date, ts_code, ret, exit_date FROM {labels}
+        WHERE label_id={qs(label_id)} AND {date_window(store, start, end, 'trade_date')}""")
+    return "composite_labels"
+
+
 def _build_ic_history(store, research, composition, registry, input_end):
     in_sample_end = research["sample"]["in_sample_end"]
     end = min(_date_key(input_end or in_sample_end), _date_key(in_sample_end))
@@ -127,6 +134,7 @@ def _build_ic_history(store, research, composition, registry, input_end):
     if len({spec["label_id"] for spec in rolling_specs}) != 1:
         raise ValueError("All rolling composites must share one label_id in a single build")
     label_id = rolling_specs[0]["label_id"]
+    label_panel = _materialize_ic_labels(store, labels, label_id, start, end)
     columns = ["signal_date", "factor_id", "universe_id", "process_id", "label_id",
                "n", "rank_ic", "max_exit_date"]
     buffer = []
@@ -138,8 +146,7 @@ def _build_ic_history(store, research, composition, registry, input_end):
             FROM (SELECT * FROM {processed} WHERE factor_id={qs(factor_id)}
                   AND universe_id={qs(composition['universe_id'])}
                   AND process_id={qs(composition['process_id'])}) p
-            JOIN (SELECT trade_date, ts_code, ret, exit_date FROM {labels}
-                  WHERE label_id={qs(label_id)}) l
+            JOIN {label_panel} l
               ON l.trade_date=p.trade_date AND l.ts_code=p.ts_code
             WHERE {window} ORDER BY p.trade_date, p.ts_code
         """
@@ -173,6 +180,7 @@ def _build_ic_history(store, research, composition, registry, input_end):
         if buffer:
             _flush(store, "composite_ic_history", buffer, columns)
         del table
+    store.db.execute("DROP TABLE IF EXISTS composite_labels")
 
 
 def _build_weights(store, research, composition, registry, start, end, input_end):
@@ -279,7 +287,7 @@ def build_composite_factors(store, start=None, end=None, input_end=None, config_
     merged = store.publish(
         "l3", "factor_value",
         f"(SELECT * FROM {existing} WHERE factor_id NOT IN ({excluded})) "
-        "UNION ALL SELECT * FROM factor_composite_parts",
+        "UNION ALL BY NAME SELECT * FROM factor_composite_parts",
         ["trade_date", "ts_code", "factor_id"], partition_by="factor_id")
     digest = hashlib.sha256(json_text(composition).encode("utf-8")).hexdigest()
     report = {"composition_sha256": digest, "components": composition["components"],
@@ -293,3 +301,39 @@ def build_composite_factors(store, start=None, end=None, input_end=None, config_
     return {"factor_ic_realized": realized, "factor_composite_weight": weights,
             "factor_composite_value": composite_values, "factor_value": merged,
             "composition_sha256": digest}
+
+
+def refresh_composite_lineage(store, built):
+    """Rebind the merged panel and this build's outputs without recomputing values.
+
+    This is scoped to the four products just built by step08, not a general
+    stale-lineage repair. Evaluation outputs must not become composite inputs.
+    """
+    processed_path = store.output("l3", "factor_processed", "manifest.json")
+    processed_sha = json.loads(processed_path.read_text(encoding="utf-8"))["sha256"]
+    products = (("l4", "factor_ic_realized"), ("l4", "factor_composite_weight"),
+                ("l3", "factor_composite_value"), ("l3", "factor_value"))
+    allowed = {f"{layer}/{name}": built[name]["sha256"] for layer, name in products}
+    allowed["l3/factor_processed"] = processed_sha
+    pending = []
+    for layer, name in products:
+        path = store.output(layer, name, "manifest.json")
+        manifest = json.loads(path.read_text(encoding="utf-8"))
+        if manifest["sha256"] != built[name]["sha256"]:
+            raise ValueError(f"Composite artifact changed before lineage refresh: {layer}/{name}")
+        upstream = dict(manifest["upstream"])
+        if "l3/factor_processed" not in upstream:
+            raise ValueError(f"Missing composite processed lineage: {layer}/{name}")
+        upstream = {key: allowed.get(key, sha) for key, sha in upstream.items()}
+        for key, expected_sha in upstream.items():
+            up_layer, up_name = key.split("/")
+            current = json.loads(store.output(up_layer, up_name, "manifest.json").read_text(
+                encoding="utf-8"))["sha256"]
+            if current != expected_sha:
+                raise ValueError(f"Unexpected stale composite upstream: {layer}/{name}: {key}")
+        pending.append((layer, name, {**manifest, "upstream": upstream}))
+    refreshed = dict(built)
+    for layer, name, manifest in pending:
+        store.write_json((layer, name, "manifest.json"), manifest)
+        refreshed[name] = manifest
+    return refreshed

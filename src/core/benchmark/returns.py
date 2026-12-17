@@ -32,9 +32,6 @@ from core.market.prices import date_window
 def build_daily_benchmark_return(store, start=None, end=None, config_root=None) -> dict:
     research = load_settings("factor_research.yaml", config_root)
     config = research["benchmark"]
-    methods = config["methods"]
-    if methods != ["equal_weight", "circ_mv_weight"]:
-        raise ValueError("factor_research.yaml benchmark.methods must be [equal_weight, circ_mv_weight]")
     research_universes = config["research_universes"]
     index_universes = config["index_universes"]
     if research["sample"]["default_universe"] not in research_universes:

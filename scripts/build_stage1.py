@@ -18,7 +18,8 @@ from core.market.prices import build_adjusted_price
 from core.market.state import build_stock_state
 from core.market.trading import build_trade_status
 from core.quality.checks import Quality, check_component, check_data_quality, file_sha256
-from core.quality.verification import add_verification_argument, verification_metadata, verification_mode
+from core.quality.audit import add_audit_argument
+from core.quality.verification import verification_metadata
 from core.universe.custom import build_custom_research_universe, validate_custom_research_universe
 from core.universe.research import build_research_universe
 
@@ -27,6 +28,19 @@ def metadata_signature(manifest):
     rows = sorted((r['path'], r['size'], r['mtime_ns']) for r in manifest['files'])
     digest = hashlib.sha256(json_text({'directories': manifest['directories'], 'files': rows}).encode('utf-8')).hexdigest()
     return {'signature': digest, 'file_count': len(rows), 'total_bytes': sum(r[1] for r in rows)}
+
+
+def raw_unchanged_proof(paths, before, after, audit=False):
+    """Centralize the optional historical source audit without moving evidence."""
+    proof = {'passed': before == after, 'before': before, 'after': after,
+             'method': 'relative path, file size and mtime_ns; raw files only read'}
+    step1 = paths.output('verification', 'local_inventory.json')
+    if step1.exists():
+        original = metadata_signature(json.loads(step1.read_text(encoding='utf-8')))
+        proof['unchanged_since_step1'] = original == after
+        if audit:
+            proof['passed'] = proof['passed'] and proof['unchanged_since_step1']
+    return proof
 
 
 def main():
@@ -39,8 +53,9 @@ def main():
     parser.add_argument('--record-run', default='latest', help='Save comparison evidence under verification/runs/NAME.json')
     parser.add_argument('--custom-universe-file', help='Optional member CSV/Parquet built after the formal research universe')
     parser.add_argument('--custom-universe-id', help='Immutable ID for --custom-universe-file')
-    add_verification_argument(parser)
+    add_audit_argument(parser)
     args = parser.parse_args()
+    mode = "audit" if args.audit else "standard"
     if bool(args.custom_universe_file) != bool(args.custom_universe_id):
         parser.error('--custom-universe-file and --custom-universe-id must be provided together')
     if not re.fullmatch(r'[A-Za-z0-9_-]+', args.record_run):
@@ -67,7 +82,7 @@ def main():
                 profile_all(store, names)
                 store.write_json(('l0', 'input_signature.json'), before)
             guard = Quality(store, args.start, args.end, args.l0_scope, True,
-                            verification=verification_mode(args.verification))
+                            verification=mode)
             guard.l0()
             if guard.report['failures']:
                 raise ValueError(f"L0 gate failed: {guard.report['failures']}")
@@ -110,20 +125,13 @@ def main():
         print('Checking L0/L1/L2 quality, PIT, lineage and file integrity', flush=True)
         with Store(paths) as store:
             report = check_data_quality(store, args.start, args.end, args.l0_scope,
-                                        verification=verification_mode(args.verification))
+                                        verification=mode)
         after = metadata_signature(inventory(paths.data_root))
-        raw_proof = {'passed': before == after, 'before': before, 'after': after,
-                     'method': 'relative path, file size and mtime_ns; raw files only read'}
-        step1 = paths.output('verification', 'local_inventory.json')
-        if step1.exists():
-            original = metadata_signature(json.loads(step1.read_text(encoding='utf-8')))
-            raw_proof['unchanged_since_step1'] = original == after
-            if verification_mode(args.verification) == 'audit':
-                raw_proof['passed'] = raw_proof['passed'] and raw_proof['unchanged_since_step1']
+        raw_proof = raw_unchanged_proof(paths, before, after, audit=args.audit)
         with Store(paths) as store:
             store.write_json(('verification', 'raw_unchanged.json'), raw_proof)
             refresh = Quality(store, args.start, args.end, args.l0_scope, True,
-                              verification=verification_mode(args.verification))
+                              verification=mode)
             refresh.report = report
             if not raw_proof['passed']:
                 refresh.fail('raw_data', 'source_changed_during_build', [], [raw_proof])
@@ -132,7 +140,7 @@ def main():
                    'start': args.start, 'end': args.end, 'l0_scope': args.l0_scope,
                    'elapsed_seconds': round(time.perf_counter()-started, 3), 'stages': stages,
                    'tables': report['tables'], 'raw_signature': after,
-                   **verification_metadata(args.verification),
+                   **verification_metadata(mode),
                    'l0_profiles': {p.stem: file_sha256(p) for p in sorted(paths.output('l0', 'profiles').glob('*.json'))}}
             store.write_json(('verification', 'runs', args.record_run + '.json'), run)
             store.write_json(('verification', 'build_status.json'), {'status': 'passed_supported_scope', **run})

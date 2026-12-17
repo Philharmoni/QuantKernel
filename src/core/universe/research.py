@@ -33,6 +33,8 @@ def build_research_universe(store, start=None, end=None):
         payload = {'engine': 'stage1_v1', 'rule': rule,
                    'listing_age_policy': 'exact_or_confirmed_lower_bound_else_unknown',
                    'st_policy': 'namechange_derived_else_unknown_membership' if rule['exclude_st'] else 'not_required',
+                   'delisting_period_policy': ('excluded_with_st_else_unknown_membership'
+                                               if rule['exclude_st'] else 'not_required'),
                    'historical_st': historical_st if rule['exclude_st'] else 'not_required'}
         serialized = json_text(payload)
         configs.append({**rule, 'config_id': hashlib.sha256(serialized.encode('utf-8')).hexdigest(),
@@ -66,6 +68,8 @@ def build_research_universe(store, start=None, end=None):
                  WHEN r.exclude_bj AND ends_with(s.ts_code,'.BJ') THEN 'EXCLUDED_BJ'
                  WHEN r.exclude_st AND s.is_st THEN 'EXCLUDED_ST'
                  WHEN r.exclude_st AND s.is_st IS NULL THEN 'ST_STATUS_UNKNOWN'
+                 WHEN r.exclude_st AND s.is_delisting_period THEN 'EXCLUDED_DELISTING_PERIOD'
+                 WHEN r.exclude_st AND s.is_delisting_period IS NULL THEN 'DELISTING_PERIOD_UNKNOWN'
                  WHEN r.min_listing_trade_days>0 AND s.listing_trade_days<r.min_listing_trade_days
                     THEN 'IPO_TOO_RECENT'
                  WHEN r.min_listing_trade_days>0 AND s.listing_trade_days IS NULL
@@ -77,7 +81,8 @@ def build_research_universe(store, start=None, end=None):
         CROSS JOIN {config_relation} r
         WHERE r.status='active' AND {date_window(store,start,end,'s.trade_date')}
     ) SELECT *,CASE WHEN exclusion_reason IS NULL THEN true
-                    WHEN exclusion_reason IN ('IDENTITY_UNKNOWN','LISTING_AGE_UNKNOWN','ST_STATUS_UNKNOWN') THEN NULL
+                    WHEN exclusion_reason IN ('IDENTITY_UNKNOWN','LISTING_AGE_UNKNOWN','ST_STATUS_UNKNOWN',
+                                              'DELISTING_PERIOD_UNKNOWN') THEN NULL
                     ELSE false END AS is_in_universe FROM classified'''
     universe_manifest = store.publish('l2', 'daily_research_universe', query,
                                        ['trade_date', 'ts_code', 'universe_id'])

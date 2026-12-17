@@ -1,6 +1,6 @@
 # Stage 2 历史验收记录
 
-> 本文记录因子研究框架的建设和阶段验收，不是每次因子实验的日志。当前规则见 `specs/STAGE2_FACTOR_RESEARCH.md`，待办见 `../TODO.md`；每次实验的代码快照、配置、结果和 manifest 保存在 `factor_research/experiments/`，正式产物与质量证据保存在 `factor_research/`。
+> 本文记录因子研究框架的建设和阶段验收，不是每次因子实验的日志。当前规则见 `specs/STAGE2_FACTOR_RESEARCH.md`，待办见 `TODO.md`；每次实验的代码快照、配置、结果和 manifest 保存在 `factor_research/experiments/`，正式产物与质量证据保存在 `factor_research/`。
 
 ## 验收结论
 
@@ -36,9 +36,10 @@ Step 0–10 已完成。当前正式库包含 18 个基础因子和 2 个透明�
 
 ## Step 5：基线因子
 
-- 因子由注册表定义输入、方向、窗口、单位和 PIT 规则，统一引擎负责计算与发布。
+- 因子由注册表定义输入、方向、窗口、描述和 PIT 规则，统一引擎负责计算与发布。
 - 滚动窗口按交易日序号，不用缺行情后的行数偷连；截断重算和双目录检查通过。
 - 覆盖率及与厂商指标的对照报告保留，口径差异如实披露，不强行调齐。
+- 2026-12 公式修正（`version: 2`）：`rev_yoy_q`、`np_yoy_q` 同比改为 `(cur - prev) / abs(prev)`（`prev <> 0`），避免负基期时亏损收窄被算成负增长；`roa_ttm`、`roe_ttm` 要求分母（总资产/归母净资产）`> 0`，避免负净资产翻转符号。
 
 ## Step 6：因子预处理
 

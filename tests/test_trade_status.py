@@ -186,6 +186,36 @@ def test_limit_prices_resolve_direction_without_any_limit_event(tmp_path, golden
     assert priced["can_sell"] is True
 
 
+@pytest.mark.parametrize("event,up,down,is_up,is_down", [
+    (None, "60", "49.5", False, True),
+    ("U", "60", "40", True, False),
+    ("D", "60", "40", False, True),
+])
+def test_lower_limit_price_without_event_and_event_price_disagreement(
+        tmp_path, golden_root, event, up, down, is_up, is_down):
+    config = _fixture_config(tmp_path, complete_limits=False)
+    raw = _copy_sources(golden_root, tmp_path / "raw")
+
+    def change_limits(rows):
+        row = next(row for row in rows if row["ts_code"] == "000001.SZ"
+                   and row["trade_date"] == "20190111")
+        row.update(up_limit=up, down_limit=down)
+
+    _change_table(raw, "stk_limit", change_limits)
+    if event:
+        _change_table(raw, "limit_list_d", lambda rows: rows.append(dict(
+            trade_date="20190111", ts_code="000001.SZ", close="49.5", limit=event)))
+    row = _index(_build_rows(raw, tmp_path / "middle", config))[("000001.SZ", date(2019, 1, 11))]
+    # Close=49.5: equality with the lower bound needs no D; U/D evidence is OR,
+    # not overwritten by a contradictory price comparison inside (40, 60).
+    assert row["raw_close"] == 49.5
+    assert row["up_limit"] == float(up) and row["down_limit"] == float(down)
+    assert row["limit_price_exists"] is True
+    assert row["is_limit_up"] is is_up and row["is_limit_down"] is is_down
+    assert row["can_buy"] is (not is_up) and row["can_sell"] is (not is_down)
+    assert row["observed_limit_events"] == ([event] if event else [])
+
+
 def test_invalid_placeholder_limit_prices_are_excluded_from_direction_facts(tmp_path, golden_root):
     config = _fixture_config(tmp_path, complete_limits=False)
     indexed = _index(_build_rows(golden_root, tmp_path / "middle", config))

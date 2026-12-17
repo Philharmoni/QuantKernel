@@ -34,8 +34,6 @@ def require_date_coverage(store, table: str, start=None, end=None):
 def _normalize_limit_prices(store):
     """Gate the raw per-stock daily limit prices; invalid rows stay excluded facts."""
     raw = store.raw("stk_limit")
-    if store.rules["trade_status"].get("limit_price_policy") != "exclude_invalid_rows_with_diagnostics":
-        raise ValueError("Unsupported trade_status.limit_price_policy")
     store.db.execute(f"""CREATE OR REPLACE TEMP VIEW normalized_limit_prices AS
         SELECT ts_code, {date_sql(qi('trade_date'))} AS trade_date,
                try_cast(up_limit AS DOUBLE) AS up_limit,
@@ -68,8 +66,6 @@ def build_trade_status(store, start=None, end=None) -> dict:
     for field in ("limit_events_complete", "suspension_events_complete"):
         if not isinstance(config[field], bool):
             raise ValueError(f"trade_status.{field} must be boolean")
-    if config["intraday_suspension_policy"] != "conservative_block_with_explicit_reason":
-        raise ValueError("Unsupported intraday_suspension_policy")
     suffixes = config["suspension_complete_code_suffixes"]
     if not isinstance(suffixes, list) or not suffixes or not set(suffixes) <= {'SH', 'SZ', 'BJ'}:
         raise ValueError("Invalid suspension_complete_code_suffixes")

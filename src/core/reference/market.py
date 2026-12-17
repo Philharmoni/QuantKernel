@@ -13,9 +13,6 @@ from core.data.store import date_sql, qi
 def build_index_daily_available(store) -> dict:
     """Validate and republish index_daily's official index OHLC quotes."""
     raw = store.raw("index_daily")
-    key = store.rules["reference_market"]["index_daily_key"]
-    if key != ["ts_code", "trade_date"]:
-        raise ValueError("reference_market.index_daily_key must be [ts_code, trade_date]")
     numbers = ["open", "high", "low", "close", "pre_close", "change", "pct_chg", "vol", "amount"]
     normalized = f"""
         SELECT ts_code,

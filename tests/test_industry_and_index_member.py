@@ -132,6 +132,29 @@ def test_daily_industry_single_row_per_known_stock_day(built_store):
     assert counts == []
 
 
+def test_reference_keys_and_industry_rules_are_fixed(built_store, monkeypatch):
+    from copy import deepcopy
+
+    store = built_store
+    tables = [("l1", "index_member_available"), ("l1", "index_weight_available"),
+              ("l3", "daily_industry")]
+
+    def rows():
+        return {(layer, name): store.rows(
+            f"SELECT * FROM {store.output_relation(layer, name)} ORDER BY ALL")
+            for layer, name in tables}
+
+    expected = rows()
+    rules = deepcopy(store.rules)
+    rules.pop("reference_membership")
+    monkeypatch.setattr(store, "rules", rules)
+    build_index_member_available(store)
+    build_index_weight_available(store)
+    # No research configuration is needed to generate the fixed industry enum.
+    build_daily_industry(store, config_root=store.output("_tmp", "unused_configs"))
+    assert rows() == expected
+
+
 def test_daily_index_member_as_of_expansion_respects_publication_lag(built_store):
     relation = built_store.output_relation("l3", "daily_index_member")
     rows = built_store.rows(f"SELECT * FROM {relation} WHERE index_code='000300.SH' "

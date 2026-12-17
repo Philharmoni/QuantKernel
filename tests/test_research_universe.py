@@ -242,6 +242,38 @@ def test_future_delisting_state_does_not_change_earlier_research_rows(tmp_path, 
     assert _index(after)[("all_a", "600001.SH", date(2019, 1, 23))]["is_in_universe"] is True
 
 
+def test_delisting_period_is_excluded_with_st_and_unknown_stays_unknown(tmp_path, golden_root):
+    raw = _copy_sources(golden_root, tmp_path / "raw")
+    path = raw / "namechange.csv"
+    with path.open(encoding="utf-8", newline="") as stream:
+        reader = csv.DictReader(stream)
+        fields = reader.fieldnames
+        rows = list(reader)
+    for row in rows:
+        if row["ts_code"] == "600001.SH":
+            # The fixture name "Ordinary delisted" contains "ST" ("DELISTED") and
+            # would already be excluded as ST; use a neutral pre-period name.
+            row["name"] = "Ordinary sample three"
+            row["end_date"] = "20190114"
+    rows.append(dict(ts_code="600001.SH", name="退市样本", start_date="20190115",
+                     end_date="", ann_date="20190115", change_reason="终止上市"))
+    rows.append(dict(ts_code="000003.SZ", name="样本退", start_date="20190121",
+                     end_date="", ann_date="20190121", change_reason="终止上市"))
+    with path.open("w", encoding="utf-8", newline="") as stream:
+        writer = csv.DictWriter(stream, fieldnames=fields)
+        writer.writeheader()
+        writer.writerows(rows)
+    indexed = _index(_build(raw, tmp_path / "middle")[0])
+    excluded = indexed[("all_a_ex_st", "600001.SH", date(2019, 1, 15))]
+    assert excluded["exclusion_reason"] == "EXCLUDED_DELISTING_PERIOD"
+    assert excluded["is_in_universe"] is False
+    assert indexed[("all_a", "600001.SH", date(2019, 1, 15))]["is_in_universe"] is True
+    assert indexed[("all_a_ex_st", "600001.SH", date(2019, 1, 14))]["exclusion_reason"] is None
+    unknown = indexed[("all_a_ex_st", "000003.SZ", date(2019, 1, 21))]
+    assert unknown["exclusion_reason"] == "DELISTING_PERIOD_UNKNOWN"
+    assert unknown["is_in_universe"] is None
+
+
 def test_research_slice_matches_full_output(tmp_path, golden_root):
     full, _ = _build(golden_root, tmp_path / "full")
     sliced, _ = _build(golden_root, tmp_path / "slice", start="20190109", end="20190123")

@@ -11,8 +11,12 @@ from core.strategy.contract import (ContractError, architecture_violations, asse
 
 
 @pytest.fixture
-def contract():
-    return load_stage3_contract()["config"]
+def contract(tmp_path):
+    (tmp_path / "configs").mkdir()
+    for name in ("strategy_research.yaml", "strategy_registry.yaml"):
+        (tmp_path / "configs" / name).write_text(Path("configs", name).read_text(encoding="utf-8"),
+                                                 encoding="utf-8")
+    return load_stage3_contract(tmp_path)["config"]
 
 
 def test_step0_freezes_scope_candidates_and_r1_boundary(contract):
@@ -77,7 +81,9 @@ def test_no_raw_access_or_label_import_in_downstream_modules(tmp_path):
 
 def test_stage2_acceptance_is_metadata_only_and_not_rerun():
     result = read_stage2_acceptance_metadata()
-    assert result["passed"] and len(result["checks"]) == 8
+    assert result["passed"] and all(result["checks"].values())
+    assert {"stage1_entry", "layering_lineage", "pit", "sample_modes", "out_of_sample"} <= set(result["checks"])
+    assert not {"architecture", "documentation"} & set(result["checks"])
     assert result["oos_formal_factors"] == []
 
 

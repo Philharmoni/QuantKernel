@@ -114,13 +114,18 @@ def test_missing_acceptance_evidence_blocks_entry(tmp_path, golden_root):
         assert "acceptance_evidence_repeatability_not_passed" in reasons
 
 
-def test_fast_entry_skips_parquet_hash_but_preserves_contract_checks(admitted_store, monkeypatch):
+def test_standard_entry_trusts_stage1_without_rehashing(admitted_store, monkeypatch):
     def unexpected_hash(_path):
-        raise AssertionError("fast entry must not hash parquet")
+        raise AssertionError("standard entry must not hash parquet")
     monkeypatch.setattr("core.factor.entry.file_sha256", unexpected_hash)
-    result = check_stage2_entry(admitted_store, verification="fast")
+    path = admitted_store.output("l1", "daily_calendar", "manifest.json")
+    manifest = json.loads(path.read_text())
+    manifest["schema"] = {}
+    manifest["primary_key"] = []
+    path.write_text(json.dumps(manifest))
+    result = check_stage2_entry(admitted_store)
     assert result["passed"] and not result["file_hash_verified"]
-    assert result["verification"] == "fast" and not result["audit_complete"]
+    assert result["verification"] == "standard" and not result["audit_complete"]
 
 
 def test_tampered_published_file_is_detected_before_binding(admitted_store):
@@ -128,8 +133,9 @@ def test_tampered_published_file_is_detected_before_binding(admitted_store):
     original = target.read_bytes()
     target.write_bytes(original + b"\x00")
     try:
+        assert check_stage2_entry(admitted_store)["passed"]
         with pytest.raises(ValueError, match="Stage 2 entry gate failed"):
-            check_stage2_entry(admitted_store)
+            check_stage2_entry(admitted_store, verification="audit")
         written = json.loads(admitted_store.output("verification", "stage2_entry.json").read_text(encoding="utf-8"))
         failure = next(f for f in written["failures"] if f["table"] == "daily_calendar")
         assert failure["check"] == "file_sha256_mismatch"

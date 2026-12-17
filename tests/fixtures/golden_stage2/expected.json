@@ -226,13 +226,16 @@
     "newey_west_t_closed_form": {
       "series": [1, 2, 3, 4],
       "horizon": 2,
-      "bartlett_lag": 1,
+      "bartlett_lag": 4,
       "mean": 2.5,
       "gamma0": 1.25,
       "gamma1": 0.3125,
-      "long_run_variance": 1.5625,
-      "expected_t": 4.0,
-      "formula": "LRV=gamma0+2*(1-1/2)*gamma1=1.5625; t=2.5/sqrt(LRV/4)=4"
+      "gamma2": -0.375,
+      "gamma3": -0.5625,
+      "gamma4": 0.0,
+      "long_run_variance": 0.85,
+      "expected_t": 5.423261445466404,
+      "formula": "L=2h=4, weights 1-lag/5: LRV=gamma0+2*(0.8*gamma1+0.6*gamma2+0.4*gamma3+0.2*gamma4)=0.85; t=2.5/sqrt(LRV/4)"
     },
     "winsorize_standardize_on_8_stock_panel": {
       "description": "Winsorize+standardize applied to the raw 8-value factor panel at T (all 8 stocks, including SA003.SZ which is still a valid factor observation even though its label is null).",

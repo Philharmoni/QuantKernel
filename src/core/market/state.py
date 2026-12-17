@@ -3,20 +3,13 @@ from core.data.store import date_sql, qi, qs
 from core.market.prices import date_window
 
 
-def _validate_namechange(store, rules):
+def delisting_period_name_sql(name_column: str) -> str:
+    """Derive the delisting period from the historical short name, not delist_date."""
+    return f"(starts_with({name_column},'退市') OR ends_with({name_column},'退'))"
+
+
+def _validate_namechange(store):
     """Normalize and gate the raw namechange intervals before any derivation."""
-    if rules.get("name_source") != "namechange":
-        raise ValueError("historical_status.name_source must be namechange")
-    if rules.get("st_name_rule") != "name_contains_st":
-        raise ValueError("historical_status.st_name_rule must be name_contains_st")
-    if rules.get("star_st_name_rule") != "name_contains_star_st":
-        raise ValueError("historical_status.star_st_name_rule must be name_contains_star_st")
-    if rules.get("interval_semantics") != "closed_start_closed_end":
-        raise ValueError("historical_status.interval_semantics must be closed_start_closed_end")
-    if rules.get("overlap_policy") != "agreed_value_else_null_ambiguous":
-        raise ValueError("historical_status.overlap_policy must be agreed_value_else_null_ambiguous")
-    if rules.get("uncovered_policy") != "null_with_uncovered_status":
-        raise ValueError("historical_status.uncovered_policy must be null_with_uncovered_status")
     raw = store.raw("namechange")
     store.db.execute(f"""CREATE OR REPLACE TEMP VIEW normalized_namechange AS
         SELECT ts_code,
@@ -48,8 +41,7 @@ def _validate_namechange(store, rules):
 def build_stock_state(store, start=None, end=None) -> dict:
     raw = store.raw("stock_basic")
     calendar = store.output_relation("l1", "daily_calendar")
-    rules = store.rules["historical_status"]
-    _validate_namechange(store, rules)
+    _validate_namechange(store)
     normalized = f"""
         SELECT ts_code, curr_type,
                {date_sql(qi('list_date'))} AS list_date,
@@ -86,7 +78,9 @@ def build_stock_state(store, start=None, end=None) -> dict:
                    bool_or(contains(upper_name,'ST')) AS any_st,
                    bool_and(contains(upper_name,'ST')) AS all_st,
                    bool_or(contains(upper_name,'*ST')) AS any_star_st,
-                   bool_and(contains(upper_name,'*ST')) AS all_star_st
+                   bool_and(contains(upper_name,'*ST')) AS all_star_st,
+                   bool_or({delisting_period_name_sql('name')}) AS any_delisting,
+                   bool_and({delisting_period_name_sql('name')}) AS all_delisting
             FROM covering GROUP BY trade_date, ts_code
         ), picked AS (
             SELECT trade_date, ts_code, name AS historical_name,
@@ -97,7 +91,7 @@ def build_stock_state(store, start=None, end=None) -> dict:
                   FROM covering) ranked WHERE rn=1
         )
         SELECT a.trade_date, a.ts_code, a.covering_intervals, a.any_st, a.all_st,
-               a.any_star_st, a.all_star_st, p.historical_name,
+               a.any_star_st, a.all_star_st, a.any_delisting, a.all_delisting, p.historical_name,
                p.name_source_file, p.name_source_row
         FROM aggregated a LEFT JOIN picked p USING (trade_date, ts_code)
     """)
@@ -119,7 +113,7 @@ def build_stock_state(store, start=None, end=None) -> dict:
             WHERE {date_window(store, start, end, 'c.trade_date')}
         ), enriched AS (
             SELECT d.*, f.covering_intervals, f.any_st, f.all_st, f.any_star_st, f.all_star_st,
-                   f.historical_name, f.name_source_file, f.name_source_row
+                   f.any_delisting, f.all_delisting, f.historical_name, f.name_source_file, f.name_source_row
             FROM dated d LEFT JOIN namechange_facts f USING (trade_date, ts_code)
         )
         SELECT trade_date, ts_code, is_listed, is_delisted, is_not_yet_listed,
@@ -148,7 +142,9 @@ def build_stock_state(store, start=None, end=None) -> dict:
                CASE WHEN NOT is_listed THEN NULL
                     WHEN covering_intervals IS NULL OR covering_intervals=0 THEN NULL
                     WHEN any_star_st<>all_star_st THEN NULL ELSE any_star_st END AS is_star_st,
-               NULL::BOOLEAN AS is_delisting_period,
+               CASE WHEN NOT is_listed THEN NULL
+                    WHEN covering_intervals IS NULL OR covering_intervals=0 THEN NULL
+                    WHEN any_delisting<>all_delisting THEN NULL ELSE any_delisting END AS is_delisting_period,
                CASE WHEN NOT is_listed THEN 'not_listed'
                     WHEN covering_intervals IS NULL OR covering_intervals=0 THEN 'namechange_uncovered'
                     WHEN any_st<>all_st OR any_star_st<>all_star_st THEN 'namechange_ambiguous'

@@ -13,10 +13,13 @@ from core.config import load_paths
 from core.config.paths import PROJECT_ROOT, Paths
 from core.data.store import Store, code_identity, date_sql, factor_partition_relation, json_text, qs
 from core.evaluation.builder import evaluate_factors
+from core.evaluation.report import dominant_decile_rows, factor_markdown, select_factor_sections
+from core.factor.ledger import append_ledger, horizon_metrics, ledger_path_for_experiment
 from core.factor.plugin import factor_source_path, load_factor_compute
-from core.factor.registry import REQUIRED_FIELDS, factor_map, factor_registry_text, load_factor_registry
+from core.factor.registry import factor_map, factor_registry_text, load_factor_registry, normalize_factor_spec
 from core.factor.report import build_factor_coverage_report
 from core.preprocess.panel import build_factor_processed
+from core.quality.audit import run_experiment_audit
 from core.quality.verification import verification_metadata, verification_mode
 from core.universe.custom import CUSTOM_TABLES, custom_universe_identity
 
@@ -25,6 +28,25 @@ EXPERIMENT_ROOT = PROJECT_ROOT / "factor_research" / "experiments"
 
 def _sha(path):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+def upstream_data_version(upstream):
+    """Identify a sorted mapping of input manifest file hashes."""
+    payload = json_text(dict(sorted(upstream.items())))
+    return "dv_" + hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
+
+
+def evaluation_upstream(official, universe=None, *, tables=None):
+    """Hash official evaluation inputs, never experiment-local publications."""
+    if tables is None:
+        tables = [("l1", "daily_calendar"), ("l1", "daily_adjusted_price"),
+                  ("l1", "daily_stock_state")]
+        tables += ([("l2", name) for name in CUSTOM_TABLES] if universe is not None else
+                   [("l2", "daily_research_universe"), ("l2", "research_universe_config")])
+        tables += [("l3", name) for name in
+                   ("daily_industry", "daily_index_member", "forward_return", "factor_value")]
+    return {f"{layer}/{name}": _sha(official.output(layer, name, "manifest.json"))
+            for layer, name in sorted(tables)}
 
 
 def _write_json(path, value):
@@ -61,6 +83,7 @@ def load_experiment(path):
     metadata_path = _resolve_experiment(path)
     root = metadata_path.parent
     experiment = yaml.safe_load(metadata_path.read_text(encoding="utf-8"))
+    experiment["factor_spec"] = normalize_factor_spec(experiment["factor_spec"])
     manifest = json.loads((root / "manifest.json").read_text(encoding="utf-8"))
     if experiment["status"] not in {"computed", "evaluated"}:
         raise ValueError(f"Experiment is not promotable/computable: {experiment['status']}")
@@ -76,12 +99,10 @@ def _experiment_spec(module, factor_id):
     spec = getattr(module, "SPEC", None) or factor_map().get(factor_id)
     if spec is None:
         raise ValueError(f"Unregistered experiment {factor_id} must define SPEC in compute.py")
-    missing = [field for field in REQUIRED_FIELDS if field not in spec]
-    if missing:
-        raise ValueError(f"Experiment spec missing fields: {missing}")
+    spec = normalize_factor_spec(spec)
     if spec["factor_id"] != factor_id:
         raise ValueError("Experiment SPEC factor_id does not match source directory")
-    return dict(spec)
+    return spec
 
 
 def run_experiment(factor_id, start=None, end=None, input_end=None, params=None,
@@ -114,8 +135,9 @@ def run_experiment(factor_id, start=None, end=None, input_end=None, params=None,
     try:
         config_root = staging / "snapshot" / "configs"
         config_root.mkdir(parents=True)
-        for path in (PROJECT_ROOT / "configs").glob("*.yaml"):
-            shutil.copy2(path, config_root / path.name)
+        for name in ("paths.yaml", "tushare_tables.yaml", "data_middle_layer.yaml",
+                     "factor_research.yaml", "factor_registry.yaml", "factor_admission.yaml"):
+            shutil.copy2(PROJECT_ROOT / "configs" / name, config_root / name)
         factors = [item for item in load_factor_registry(config_root)["factors"]
                    if item["factor_id"] != factor_id]
         factors.append(spec)
@@ -145,22 +167,8 @@ def run_experiment(factor_id, start=None, end=None, input_end=None, params=None,
                 FROM {values_rel}""").fetchone()
             if not stats[0] or stats[0] != stats[1] or stats[5]:
                 raise ValueError(f"Invalid factor experiment values: {stats}")
-            truncation_date = end if mode == "audit" else None
-            truncation = {"status": "not_requested", "passed": None}
-            if truncation_date:
-                truncated = module.compute(store, start=truncation_date, end=truncation_date,
-                                           input_end=truncation_date, spec=spec, params=params)
-                mismatches = store.db.execute(f"""SELECT count(*) FROM (
-                    (SELECT trade_date,ts_code,factor_id,value FROM experiment_full WHERE trade_date={date_sql(qs(truncation_date))}
-                     EXCEPT SELECT trade_date,ts_code,factor_id,value FROM {truncated})
-                    UNION ALL
-                    (SELECT trade_date,ts_code,factor_id,value FROM {truncated}
-                     EXCEPT SELECT trade_date,ts_code,factor_id,value FROM experiment_full WHERE trade_date={date_sql(qs(truncation_date))})
-                )""").fetchone()[0]
-                truncation = {"status": "executed", "date": truncation_date,
-                              "mismatches": mismatches, "passed": mismatches == 0}
-                if mismatches:
-                    raise ValueError(f"Experiment truncation mismatch: {mismatches}")
+            truncation = (run_experiment_audit(store, module, end, spec, params)
+                          if mode == "audit" else {"status": "not_requested", "passed": None})
         schema = {field.name: str(field.type) for field in pq.read_schema(output)}
         manifest = {"experiment_id": experiment_id, "factor_id": factor_id,
                     "factor_values": {"path": "factor_values.parquet", "rows": stats[0],
@@ -191,6 +199,7 @@ def _peer_correlations(store, candidate, official, research):
     local = store.output_relation("l3", "factor_processed")
     peers = factor_partition_relation(official.output("l3", "factor_processed"))
     universe = qs(research["composition"]["universe_id"])
+    threshold = float(research.get("correlation", {}).get("redundancy_threshold", 0.7))
     return store.rows(f"""WITH candidate AS (
         SELECT trade_date,ts_code,value FROM {local}
         WHERE factor_id={qs(candidate)} AND universe_id={universe} AND process_id='ws_z'
@@ -201,11 +210,40 @@ def _peer_correlations(store, candidate, official, research):
     ), daily AS (
         SELECT trade_date,peer,corr(candidate_value,peer_value) AS correlation
         FROM paired GROUP BY 1,2 HAVING count(*)>=30
-    ) SELECT peer,count(*) AS days,avg(correlation) AS mean_correlation,
-      max(abs(correlation)) AS max_abs_daily_correlation FROM daily GROUP BY peer ORDER BY peer""")
+    ) SELECT peer,count(*) AS days,count(*) AS n_days,
+      avg(correlation) AS mean_correlation,
+      avg(abs(correlation)) AS mean_abs_correlation,
+      max(abs(correlation)) AS max_abs_daily_correlation,
+      abs(avg(correlation)) >= {threshold} AS redundant
+      FROM daily GROUP BY peer
+      ORDER BY abs(avg(correlation)) DESC, peer""")
 
 
-def evaluate_experiment(path, profile=None, universe=None):
+def _experiment_deciles(store, candidate, selected_universe, in_sample_end):
+    quantile_relation = store.output_relation("l4", "factor_quantile_return")
+    cutoff = date_sql(qs(in_sample_end))
+    in_sample = store.rows(f"""
+        SELECT process_id, label_id, group_count, group_id,
+               avg(ret) AS mean_return, count(ret) AS n_periods
+        FROM {quantile_relation}
+        WHERE factor_id={qs(candidate)} AND universe_id={qs(selected_universe)}
+          AND sample_mode='theoretical' AND segment_id='full'
+          AND trade_date<={cutoff} AND ret IS NOT NULL
+        GROUP BY 1,2,3,4
+    """)
+    if not in_sample:
+        in_sample = store.rows(f"""
+            SELECT process_id, label_id, group_count, group_id,
+                   avg(ret) AS mean_return, count(ret) AS n_periods
+            FROM {quantile_relation}
+            WHERE factor_id={qs(candidate)} AND universe_id={qs(selected_universe)}
+              AND sample_mode='theoretical' AND segment_id='full' AND ret IS NOT NULL
+            GROUP BY 1,2,3,4
+        """)
+    return dominant_decile_rows(in_sample)
+
+
+def evaluate_experiment(path, profile=None, universe=None, ledger_path=None):
     root, experiment, compute_manifest = load_experiment(path)
     official = load_paths(profile=profile)
     candidate = experiment["factor_id"]
@@ -215,6 +253,17 @@ def evaluate_experiment(path, profile=None, universe=None):
     evaluation = root / "evaluation" if universe is None else root / "evaluations" / universe
     if evaluation.exists():
         raise FileExistsError(f"Evaluation already exists: {evaluation}")
+    upstream = evaluation_upstream(official, universe)
+    version = {"upstream": upstream, "data_version": upstream_data_version(upstream)}
+    research = yaml.safe_load((config_root / "factor_research.yaml").read_text(encoding="utf-8"))
+    selected_universe = universe or research["composition"]["universe_id"]
+    if universe is None:
+        configs = pq.read_table(official.output("l2", "research_universe_config", "part-00000.parquet"),
+                                 columns=["universe_id", "config_id"]).to_pylist()
+        selected = [row for row in configs if row["universe_id"] == selected_universe]
+        if len(selected) != 1 or not selected[0]["config_id"]:
+            raise ValueError(f"Missing/ambiguous research universe config: {selected_universe}")
+        version["universe_config_id"] = selected[0]["config_id"]
     middle = (root / "work" / "upstream_middle" if universe is None else
               root / "work" / "universes" / universe / "upstream_middle")
     paths = Paths(official.data_root, middle, evaluation)
@@ -226,8 +275,6 @@ def evaluate_experiment(path, profile=None, universe=None):
         _link_tree(official.output(layer, name), paths.output(layer, name))
     for name in ("daily_industry", "daily_index_member", "forward_return"):
         _link_tree(official.output("l3", name), paths.output("l3", name))
-    research = yaml.safe_load((config_root / "factor_research.yaml").read_text(encoding="utf-8"))
-    selected_universe = universe or research["composition"]["universe_id"]
     market_cap_root = official.output("l3", "factor_value")
     market_cap = factor_partition_relation(market_cap_root)
     with Store(paths, config_root=config_root, stage="stage2") as store:
@@ -236,22 +283,27 @@ def evaluate_experiment(path, profile=None, universe=None):
         store.publish("l3", "factor_value",
                       f"SELECT trade_date,ts_code,factor_id,value FROM read_parquet({qs(values.as_posix())})",
                       ["trade_date", "ts_code", "factor_id"], partition_by="factor_id")
-        build_factor_coverage_report(store, config_root=config_root, factor_ids=[candidate])
+        build_factor_coverage_report(store, config_root=config_root, factor_ids=[candidate],
+                                     start=experiment["start"], end=experiment["end"])
         build_factor_processed(store, experiment["start"], experiment["end"], config_root,
                                [candidate], False, market_cap, custom_universe_id=universe)
         results = evaluate_factors(store, experiment["start"], experiment["end"], [candidate],
                                    config_root=config_root, merge_existing=False,
                                    market_cap_relation=market_cap, custom_universe_id=universe)
         summary_relation = store.output_relation("l4", "factor_summary")
-        rows = store.rows(f"""SELECT * FROM {summary_relation}
+        all_rows = store.rows(f"""SELECT * FROM {summary_relation}
             WHERE factor_id={qs(candidate)} AND universe_id={qs(selected_universe)}
-              AND process_id='ws_z' AND sample_mode='theoretical' AND segment_id='full'
-              AND period_id IN ('in_sample','full') ORDER BY label_id""")
-        in_sample_rows = [row for row in rows if row["period_id"] == "in_sample"]
-        if in_sample_rows:
-            rows = in_sample_rows
+              AND sample_mode='theoretical'""")
+        sections = select_factor_sections(all_rows)
+        tradable_rows = store.rows(f"""SELECT * FROM {summary_relation}
+            WHERE factor_id={qs(candidate)} AND universe_id={qs(selected_universe)}
+              AND sample_mode='tradable'""")
+        tradable_performance = select_factor_sections(tradable_rows)["quantile_performance"]
+        rows = sections["ic_decay"]
         if not rows:
             raise ValueError("Experiment produced no primary evaluation summary")
+        deciles = _experiment_deciles(store, candidate, selected_universe,
+                                      research["sample"]["in_sample_end"])
         correlations = [] if universe is not None else _peer_correlations(store, candidate, official, research)
         coverage = json.loads(paths.output("l3", "factor_value", "coverage_report.json").read_text())
         processing = json.loads(paths.output("l3", "factor_processed", "processing_report.json").read_text())
@@ -259,32 +311,63 @@ def evaluate_experiment(path, profile=None, universe=None):
                    "status": "evaluated", "technical_passed": True,
                    "query_scope": {"universe_id": selected_universe,
                                    "process_id": "ws_z", "sample_mode": "theoretical",
-                                   "segment_id": "full", "period_id": "in_sample"},
-                   "metrics": rows, "coverage": coverage["summary"],
+                                   "segment_id": "full", "period_id": rows[0]["period_id"]},
+                   "metrics": rows,
+                   "sections": {key: sections[key] for key in (
+                       "ic_decay", "process_comparison", "quantile_performance",
+                       "annual", "segments", "out_of_sample")},
+                   "deciles": deciles,
+                   "coverage": coverage["summary"],
                    "preprocessing": processing["summary"], "peer_correlations": correlations,
                    "table_manifests": {name: manifest["sha256"] for name, manifest in results.items()},
-                   "oos_evaluated": False}
+                   "oos_evaluated": False, **version}
         if universe is not None:
             summary["query_scope"]["universe_type"] = "custom_file"
             summary["peer_correlations_status"] = "skipped_custom_universe"
         _write_json(evaluation / "summary.json", summary)
-        lines = [f"# Factor experiment: {candidate}", "",
-                 f"Experiment: `{experiment['experiment_id']}`", "",
-                 "| Horizon | RankIC | RankICIR | NW t | Long/short annualized | Long/short Sharpe |",
-                 "|---|---:|---:|---:|---:|---:|"]
-        for row in rows:
-            lines.append(f"| {row['label_id']} | {row['rank_ic_mean']:.6f} | {row['rank_icir']:.6f} "
-                         f"| {row['rank_ic_t_stat']:.4f} | {row['long_short_annualized_return']:.6f} "
-                         f"| {row['long_short_sharpe']:.4f} |")
-        lines += ["", "Detailed metrics and peer correlations are in `summary.json`.", ""]
-        (evaluation / "report.md").write_text("\n".join(lines), encoding="utf-8")
+        report_payload = {
+            "factor": experiment["factor_spec"],
+            "sample_status": sections["sample_status"],
+            "coverage": coverage["summary"][0] if coverage["summary"] else {},
+            "preprocessing": processing["summary"][0] if processing["summary"] else {},
+            "ic_decay": sections["ic_decay"],
+            "process_comparison": sections["process_comparison"],
+            "quantile_performance": sections["quantile_performance"],
+            "tradable_performance": tradable_performance,
+            "annual": sections["annual"],
+            "segments": sections["segments"],
+            "out_of_sample": sections["out_of_sample"],
+            "deciles": deciles,
+            "correlations": correlations,
+            "correlations_note": ("自定义股票池不计算相对正式因子库的 peer 相关性。"
+                                  if universe is not None else None),
+        }
+        (evaluation / "report.md").write_text(factor_markdown(report_payload), encoding="utf-8")
         manifest = {"factor_id": candidate, "experiment_id": experiment["experiment_id"],
                     "technical_passed": True, "compute_manifest_sha256": _sha(root / "manifest.json"),
                     "summary_sha256": _sha(evaluation / "summary.json"),
                     "report_sha256": _sha(evaluation / "report.md"),
                     "source_code_sha256": compute_manifest["code_sha256"],
-                    "table_manifests": summary["table_manifests"]}
+                    "table_manifests": summary["table_manifests"], **version}
         if universe is not None:
             manifest["universe"] = custom_universe_identity(store, universe)
         _write_json(evaluation / "manifest.json", manifest)
+        append_ledger(
+            ledger_path or ledger_path_for_experiment(root),
+            factor_id=candidate,
+            source="experiment",
+            experiment_id=experiment["experiment_id"],
+            params=experiment.get("params") or {},
+            universe=selected_universe,
+            code_sha256=compute_manifest["code_sha256"],
+            data_version=version["data_version"],
+            metrics=horizon_metrics(rows),
+        )
     return summary
+
+
+def run_and_evaluate(factor_id, *, universe=None, profile=None, **kwargs):
+    """Run an immutable factor experiment and immediately evaluate it in-sample."""
+    result = run_experiment(factor_id, profile=profile, **kwargs)
+    summary = evaluate_experiment(result["root"], profile=profile, universe=universe)
+    return result, summary

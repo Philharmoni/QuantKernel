@@ -43,7 +43,16 @@ def compute_factor_parts(store, start=None, end=None, input_end=None,
 
 
 def build_factor_values(store, start=None, end=None, input_end=None,
-                        factor_ids=None, config_root=None) -> dict:
+                        factor_ids=None, config_root=None, merge_existing=False) -> dict:
+    """merge_existing keeps every other factor's published partition and replaces only factor_ids."""
     compute_factor_parts(store, start, end, input_end, factor_ids, config_root)
-    return store.publish("l3", "factor_value", "SELECT * FROM factor_parts",
+    query = "SELECT * FROM factor_parts"
+    if merge_existing:
+        if factor_ids is None:
+            raise ValueError("merge_existing requires an explicit factor_ids list")
+        existing = store.output_relation("l3", "factor_value")
+        excluded = ", ".join(qs(factor_id) for factor_id in factor_ids)
+        query = (f"(SELECT * FROM {existing} WHERE factor_id NOT IN ({excluded})) "
+                 "UNION ALL BY NAME SELECT * FROM factor_parts")
+    return store.publish("l3", "factor_value", query,
                          ["trade_date", "ts_code", "factor_id"], partition_by="factor_id")

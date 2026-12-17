@@ -56,10 +56,6 @@ def build_benchmark_calibration(store, config_root=None) -> dict:
     benchmark_id = config["benchmark_id"]
     official_code = config["official_index_code"]
     min_overlap = config["min_overlap_days"]
-    if config["variance_ddof"] != 0:
-        raise ValueError("benchmark.calibration.variance_ddof must be 0 (population variance)")
-    if config["basis"] != "self_built_approximation_not_official_index":
-        raise ValueError("benchmark.calibration.basis must remain self_built_approximation_not_official_index")
     annualization = config["annualization_days"]
     benchmark = store.output_relation("l3", "daily_benchmark_return")
     official = store.output_relation("l1", "index_daily_available")

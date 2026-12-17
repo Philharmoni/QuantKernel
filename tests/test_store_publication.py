@@ -2,7 +2,7 @@ import json
 
 from core.config import Paths
 from core.data.store import Store, stored_artifact_sha256
-from core.pipeline.stage2 import _prepare_repeat_paths
+from core.quality.audit import _prepare_repeat_paths
 
 
 def test_republished_upstream_records_new_file_identity(tmp_path, golden_root):

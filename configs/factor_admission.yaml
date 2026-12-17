@@ -3,6 +3,15 @@ require_manual_approval: true
 min_rank_ic_days: 60
 # Optional numeric research thresholds. Null means that human review decides.
 min_abs_rank_ic: null
+# Newey-West t of RankIC, checked on every primary horizon.
+min_abs_nw_t: 3
+# Multiple-testing guard: the more times a factor_id was tried (rows in
+# factor_research/experiments/trial_ledger.jsonl, experiments and quick_eval
+# alike), the higher the required |NW t|. The largest matching step wins; the
+# effective threshold is never below min_abs_nw_t.
+trial_count_thresholds:
+  - {min_trials: 10, min_abs_nw_t: 3.5}
+  - {min_trials: 30, min_abs_nw_t: 4.0}
 min_abs_rank_icir: null
 max_abs_peer_correlation: null
 require_primary_horizons: [5, 20]

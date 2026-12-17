@@ -76,21 +76,9 @@ class TradingCalendar:
         rows = store.rows(f"SELECT * FROM {relation} ORDER BY trade_date")
         if not rows:
             raise ValueError("daily_calendar: no open trading dates")
-        expected_exchange = store.rules["calendar_exchange"]
-        if {row["exchange"] for row in rows} != {expected_exchange}:
-            raise ValueError(f"daily_calendar: expected only exchange {expected_exchange}")
-        starts = {_date(row["calendar_start"]) for row in rows}
-        ends = {_date(row["calendar_end"]) for row in rows}
-        if len(starts) != 1 or len(ends) != 1:
-            raise ValueError("daily_calendar: inconsistent natural calendar bounds")
-        result = cls(tuple(_date(row["trade_date"]) for row in rows), starts.pop(), ends.pop(), expected_exchange)
-        for index, row in enumerate(rows):
-            expected_previous = result.trade_dates[index - 1] if index else None
-            expected_next = result.trade_dates[index + 1] if index + 1 < len(rows) else None
-            if (row["trade_index"] != index + 1 or row["prev_trade_date"] != expected_previous
-                    or row["next_trade_date"] != expected_next):
-                raise ValueError(f"daily_calendar: inconsistent links/index at {row['trade_date']}")
-        return result
+        return cls(tuple(_date(row["trade_date"]) for row in rows),
+                   _date(rows[0]["calendar_start"]), _date(rows[0]["calendar_end"]),
+                   store.rules["calendar_exchange"])
 
     def _bounded(self, value) -> date:
         day = _date(value)

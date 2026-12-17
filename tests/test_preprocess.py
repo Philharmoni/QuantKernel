@@ -290,6 +290,20 @@ def test_custom_universe_is_processed_as_an_independent_cross_section(tmp_path):
                                    merge_existing=True, custom_universe_id="fixture_pool")
 
 
+def test_preprocessing_fixed_methods_do_not_read_metadata(built, monkeypatch):
+    from core.config.settings import load_settings
+
+    store, destination = built
+    research = load_settings("factor_research.yaml", destination)
+    for key in ("winsorize_method", "standardize", "winsorize_zero_mad", "missing_policy"):
+        research["preprocessing"].pop(key)
+    monkeypatch.setattr("core.preprocess.panel.load_settings", lambda *args: research)
+    relation = store.output_relation("l3", "factor_processed")
+    expected = store.rows(f"SELECT * FROM {relation} ORDER BY ALL")
+    build_factor_processed(store, config_root=destination)
+    assert store.rows(f"SELECT * FROM {relation} ORDER BY ALL") == expected
+
+
 def test_preprocess_module_isolation_guards():
     assert check_no_raw_access() == []
     assert check_factor_label_isolation() == []

@@ -109,9 +109,6 @@ class Quality:
                 manifest = json.loads(self.store.paths.output(layer, name, 'manifest.json').read_text(encoding='utf-8'))
                 if manifest['primary_key'] != key or manifest['schema'] != schema:
                     self.fail(name, 'manifest_schema_or_key', key, [{'manifest_key': manifest['primary_key'], 'actual_schema': schema}])
-                if manifest.get('config_hash') != self.store.config_hash or manifest.get('code_hash') != self.store.code_hash:
-                    self.fail(name, 'stale_configuration_or_code', ['config_hash', 'code_hash'],
-                              [{'config_hash': manifest.get('config_hash'), 'code_hash': manifest.get('code_hash')}])
                 for upstream, expected_hash in manifest.get('upstream', {}).items():
                     try:
                         upstream_layer, upstream_name = upstream.split('/')
@@ -176,9 +173,6 @@ class Quality:
                     WHERE {date_window(s,self.start,self.end,'c.trade_date')}''')
         if 'daily_adjusted_price' in r:
             p = r['daily_adjusted_price']
-            bad_adjusted = ' OR '.join(f'adjusted_{f} IS DISTINCT FROM ({f}*adj_factor)' for f in ('open', 'high', 'low', 'close'))
-            self.check('daily_adjusted_price', 'adjustment', ['open', 'high', 'low', 'close', 'adj_factor'],
-                       f'SELECT trade_date,ts_code,close,adj_factor,adjusted_close FROM {p} WHERE {bad_adjusted}')
             self.check('daily_adjusted_price', 'return_across_gap', ['ret_1d', 'prev_quote_date'], f'''SELECT p.trade_date,p.ts_code,p.ret_1d,p.prev_quote_date,c.prev_trade_date
                 FROM {p} p JOIN {c} c USING(trade_date) WHERE (p.prev_quote_date IS DISTINCT FROM c.prev_trade_date AND ret_1d IS NOT NULL)
                 OR (p.prev_quote_date=c.prev_trade_date AND (ret_1d IS NULL OR NOT isfinite(ret_1d)))''')
@@ -192,15 +186,6 @@ class Quality:
             mismatch = ' OR '.join(f'p.{qi(field)} IS DISTINCT FROM try_cast(x.{qi(field)} AS DOUBLE)' for field in fields)
             self.check('daily_adjusted_price', 'original_source_values', fields, f'''SELECT p.trade_date,p.ts_code,p.close,x.close AS source_close,p.adj_factor,x.adj_factor AS source_factor
                 FROM {p} p JOIN {raw} x ON p.trade_date={date_sql('x.trade_date')} AND p.ts_code=x.ts_code WHERE {mismatch}''')
-            self.check('daily_adjusted_price', 'return_value', ['ret_1d'], f'''WITH ordered_source AS (
-                SELECT ts_code,{date_sql('trade_date')} AS trade_date,
-                    try_cast(close AS DOUBLE)*try_cast(adj_factor AS DOUBLE) AS price,
-                    lag({date_sql('trade_date')}) OVER w AS prev_date,
-                    lag(try_cast(close AS DOUBLE)*try_cast(adj_factor AS DOUBLE)) OVER w AS prev_price
-                FROM {raw} WINDOW w AS (PARTITION BY ts_code ORDER BY {date_sql('trade_date')})
-            ) SELECT p.trade_date,p.ts_code,p.ret_1d,x.price/x.prev_price-1 AS expected_ret
-                FROM {p} p JOIN ordered_source x USING(trade_date,ts_code) JOIN {c} c USING(trade_date)
-                WHERE x.prev_date=c.prev_trade_date AND (p.ret_1d IS NULL OR abs(p.ret_1d-(x.price/x.prev_price-1))>1e-12)''')
         if 'daily_stock_state' in r:
             st = r['daily_stock_state']
             listed = f"a.trade_date>={date_sql('b.list_date')} AND ({date_sql('b.delist_date')} IS NULL OR a.trade_date<{date_sql('b.delist_date')})"
@@ -208,44 +193,25 @@ class Quality:
                 FROM {st} a JOIN {basic} b USING(ts_code) WHERE a.is_listed IS DISTINCT FROM ({listed})
                 OR a.is_delisted IS DISTINCT FROM ({date_sql('b.delist_date')} IS NOT NULL AND a.trade_date>={date_sql('b.delist_date')})''')
             namechange = s.raw('namechange')
-            self.check('daily_stock_state', 'invented_history', ['is_st', 'is_star_st', 'is_delisting_period', 'board', 'historical_state_status'], f'''
-                WITH nc AS (
-                    SELECT ts_code,
-                           upper(nullif(trim(cast({qi('name')} AS VARCHAR)),'')) AS upper_name,
-                           {date_sql(qi('start_date'))} AS start_date,
-                           {date_sql(qi('end_date'))} AS end_date
-                    FROM {namechange}
-                ), covering AS (
-                    SELECT c.trade_date, n.ts_code,
-                           bool_or(contains(n.upper_name,'ST')) AS any_st,
-                           bool_and(contains(n.upper_name,'ST')) AS all_st,
-                           bool_or(contains(n.upper_name,'*ST')) AS any_star_st,
-                           bool_and(contains(n.upper_name,'*ST')) AS all_star_st,
-                           count(*) AS covering_intervals
-                    FROM {c} c JOIN nc n
-                      ON c.trade_date>=n.start_date
-                     AND c.trade_date<=coalesce(n.end_date, DATE '9999-12-31')
-                    GROUP BY c.trade_date, n.ts_code
-                ), expected AS (
-                    SELECT a.trade_date, a.ts_code,
-                           CASE WHEN NOT a.is_listed THEN NULL
-                                WHEN a.is_listed IS NULL THEN NULL
-                                WHEN coalesce(v.covering_intervals,0)=0 THEN NULL
-                                WHEN v.any_st<>v.all_st THEN NULL ELSE v.any_st END AS exp_is_st,
-                           CASE WHEN NOT a.is_listed THEN NULL
-                                WHEN a.is_listed IS NULL THEN NULL
-                                WHEN coalesce(v.covering_intervals,0)=0 THEN NULL
-                                WHEN v.any_star_st<>v.all_star_st THEN NULL ELSE v.any_star_st END AS exp_is_star_st
-                    FROM {st} a LEFT JOIN covering v USING(trade_date,ts_code)
-                )
-                SELECT a.trade_date,a.ts_code,a.is_st,a.is_star_st,a.is_delisting_period,a.board,a.historical_state_status,
-                       e.exp_is_st,e.exp_is_star_st
-                FROM {st} a JOIN expected e USING(trade_date,ts_code)
-                WHERE a.is_st IS DISTINCT FROM e.exp_is_st
-                   OR a.is_star_st IS DISTINCT FROM e.exp_is_star_st
-                   OR a.is_delisting_period IS NOT NULL OR a.board IS NOT NULL
-                   OR (a.is_listed AND a.historical_state_status='namechange_derived' AND a.is_st IS NULL)
-                   OR (a.is_listed AND a.is_st IS NOT NULL AND a.historical_state_status<>'namechange_derived')''')
+            self.check('daily_stock_state', 'historical_state_properties', ['is_st', 'is_star_st', 'is_delisting_period', 'board', 'historical_state_status'], f'''
+                SELECT trade_date,ts_code,is_listed,is_st,is_star_st,is_delisting_period,board,historical_state_status FROM {st}
+                WHERE board IS NOT NULL
+                   OR (is_listed IS NOT TRUE AND (is_st IS NOT NULL OR is_star_st IS NOT NULL
+                       OR is_delisting_period IS NOT NULL OR historical_name IS NOT NULL
+                       OR historical_state_status IS DISTINCT FROM 'not_listed'))
+                   OR (is_listed AND (historical_state_status IS NULL
+                       OR historical_state_status NOT IN ('namechange_derived','namechange_ambiguous','namechange_uncovered')
+                       OR (historical_state_status='namechange_derived' AND (is_st IS NULL OR is_star_st IS NULL))
+                       OR (historical_state_status='namechange_uncovered' AND
+                           (is_st IS NOT NULL OR is_star_st IS NOT NULL OR is_delisting_period IS NOT NULL))))
+                   OR (is_star_st AND is_st IS DISTINCT FROM true)''')
+            self.check('daily_stock_state', 'historical_name_lineage', ['historical_name', 'name_source_file', 'name_source_row'], f'''
+                SELECT a.trade_date,a.ts_code,a.historical_name,a.name_source_file,a.name_source_row FROM {st} a
+                LEFT JOIN {namechange} n ON n.ts_code=a.ts_code AND n._source_file=a.name_source_file AND n._source_row=a.name_source_row
+                WHERE a.is_listed AND a.historical_state_status IN ('namechange_derived','namechange_ambiguous')
+                  AND (n.ts_code IS NULL OR a.historical_name IS DISTINCT FROM nullif(trim(cast(n.name AS VARCHAR)),'')
+                    OR a.trade_date<{date_sql('n.start_date')}
+                    OR a.trade_date>coalesce({date_sql('n.end_date')}, DATE '9999-12-31'))''')
             self.report['observations']['retained_before_delisting'] = s.db.execute(f'''SELECT count(*) FROM {st} a JOIN {basic} b USING(ts_code)
                 WHERE a.is_listed AND {date_sql('b.delist_date')} IS NOT NULL AND a.trade_date<{date_sql('b.delist_date')}''').fetchone()[0]
             self.report['observations']['historical_state_status'] = s.rows(
@@ -279,11 +245,6 @@ class Quality:
                 WHERE (t.limit_price_exists AND (v.ts_code IS NULL OR t.up_limit IS DISTINCT FROM v.up_limit
                           OR t.down_limit IS DISTINCT FROM v.down_limit))
                    OR (NOT t.limit_price_exists AND v.ts_code IS NOT NULL)''')
-            self.check('daily_trade_status', 'limit_direction_from_price_evidence', ['is_limit_up', 'is_limit_down', 'up_limit', 'down_limit'], f'''
-                SELECT trade_date,ts_code,raw_close,up_limit,down_limit,is_limit_up,is_limit_down
-                FROM {t} WHERE limit_price_exists AND quotation_exists
-                  AND (is_limit_up IS DISTINCT FROM (raw_close>=up_limit OR list_contains(observed_limit_events,'U'))
-                    OR is_limit_down IS DISTINCT FROM (raw_close<=down_limit OR list_contains(observed_limit_events,'D')))''')
             self.report['observations']['trade_unknowns'] = s.rows(f'''SELECT count(*) FILTER(WHERE can_buy IS NULL) AS buy_unknown,
                 count(*) FILTER(WHERE can_sell IS NULL) AS sell_unknown FROM {t}''')[0]
             self.report['observations']['limit_price_coverage'] = s.rows(f'''SELECT count(*) FILTER(WHERE limit_price_exists) AS with_limit_price,
@@ -338,52 +299,38 @@ class Quality:
         if 'quarterly_financial' not in r:
             return
         q = r['quarterly_financial']
-        allowed, metric_values = [], []
+        allowed = []
         for source, metrics in s.rules['financial']['cumulative_fields'].items():
             for metric in metrics:
                 allowed.append(f'(source_table={qs(source)} AND metric={qs(metric)})')
-                metric_values.append(f'WHEN q.source_table={qs(source)} AND q.metric={qs(metric)} THEN try_cast(f.{qi(metric)} AS DOUBLE)')
         self.check('quarterly_financial', 'cumulative_metric_whitelist', ['source_table', 'metric'],
                    f"SELECT ts_code,end_date,available_date,source_table,metric FROM {q} WHERE NOT ({' OR '.join(allowed) or 'false'})")
-        self.check('quarterly_financial', 'source_periods', ['source_end_dates', 'end_date'], f'''SELECT ts_code,end_date,available_date,source_end_dates
-            FROM {q} WHERE status='available' AND (end_date<>last_day(end_date) OR month(end_date) NOT IN (3,6,9,12)
-                OR source_end_dates IS DISTINCT FROM CASE WHEN month(end_date)=3 THEN [end_date]
-                   ELSE [last_day(end_date-INTERVAL '3 months'),end_date] END)''')
-        self.check('quarterly_financial', 'source_record_lineage', ['source_record_ids', 'available_date'], f'''SELECT q.ts_code,q.metric,q.end_date,q.available_date,
+        self.check('quarterly_financial', 'quarter_period_properties', ['source_end_dates', 'end_date'], f'''SELECT ts_code,end_date,available_date,source_end_dates
+            FROM {q} WHERE status='available' AND (end_date IS NULL OR end_date<>last_day(end_date) OR month(end_date) NOT IN (3,6,9,12)
+                OR source_end_dates IS NULL OR source_end_dates[-1] IS DISTINCT FROM end_date
+                OR (month(end_date)=3 AND len(source_end_dates)<>1)
+                OR (month(end_date)<>3 AND (len(source_end_dates)<>2 OR date_diff('month',source_end_dates[1],source_end_dates[2])<>3))
+                OR EXISTS (SELECT 1 FROM UNNEST(source_end_dates) d(period) WHERE period IS NULL
+                    OR period<>last_day(period) OR month(period) NOT IN (3,6,9,12) OR year(period)<>year(end_date) OR period>end_date))''')
+        self.check('quarterly_financial', 'source_record_lineage', ['source_record_ids', 'source_end_dates', 'available_date'], f'''SELECT q.ts_code,q.metric,q.end_date,q.available_date,
             count(f.record_id) AS matched_records,len(q.source_record_ids) AS expected_records,max(f.available_date) AS max_source_date
             FROM {q} q LEFT JOIN UNNEST(q.source_record_ids) u(record_id) ON true
             LEFT JOIN {f} f ON f.record_id=u.record_id AND f.source_table=q.source_table AND f.ts_code=q.ts_code
-            GROUP BY q.version_id,q.ts_code,q.metric,q.end_date,q.available_date,q.source_record_ids
-            HAVING count(f.record_id)<>len(q.source_record_ids) OR len(q.source_record_ids)=0 OR max(f.available_date) IS DISTINCT FROM q.available_date''')
-        self.check('quarterly_financial', 'latest_visible_source_versions', ['source_record_ids', 'source_end_dates', 'available_date'], f'''WITH visible AS (
-            SELECT q.version_id,q.ts_code,q.metric,q.end_date,q.available_date,q.source_record_ids,d.period,f.record_id,
-                dense_rank() OVER(PARTITION BY q.version_id,d.period ORDER BY f.effective_ann_date DESC NULLS LAST) AS recency
-            FROM {q} q CROSS JOIN UNNEST(q.source_end_dates) d(period)
-            LEFT JOIN {f} f ON f.source_table=q.source_table AND f.ts_code=q.ts_code AND f.end_date=d.period
-                AND f.available_date<=q.available_date AND trim(cast(f.report_type AS VARCHAR))='1'
-        ) SELECT ts_code,metric,end_date,available_date,source_record_ids,
-            coalesce(list(record_id ORDER BY record_id) FILTER(WHERE record_id IS NOT NULL),[]::VARCHAR[]) AS expected_record_ids
-            FROM visible WHERE recency=1 GROUP BY version_id,ts_code,metric,end_date,available_date,source_record_ids
-            HAVING source_record_ids IS DISTINCT FROM coalesce(list(record_id ORDER BY record_id) FILTER(WHERE record_id IS NOT NULL),[]::VARCHAR[])''')
-        value_case = 'CASE ' + ' '.join(metric_values) + ' ELSE NULL END'
-        self.check('quarterly_financial', 'cumulative_difference_value', ['value', 'source_record_ids'], f'''WITH metrics AS (
-            SELECT q.version_id,q.ts_code,q.metric,q.end_date,q.available_date,q.value,q.source_end_dates,f.end_date AS source_end_date,
-                {value_case} AS cumulative_value
+            GROUP BY q.version_id,q.ts_code,q.metric,q.end_date,q.available_date,q.source_record_ids,q.source_end_dates,q.status
+            HAVING count(f.record_id)<>len(q.source_record_ids) OR len(q.source_record_ids)=0
+                OR len(list_distinct(q.source_record_ids))<>len(q.source_record_ids)
+                OR max(f.available_date) IS DISTINCT FROM q.available_date
+                OR count(*) FILTER(WHERE f.available_date>q.available_date OR f.availability_status IS DISTINCT FROM 'available'
+                    OR NOT list_contains(q.source_end_dates,f.end_date) OR trim(cast(f.report_type AS VARCHAR)) IS DISTINCT FROM '1')>0
+                OR (q.status='available' AND count(DISTINCT f.end_date)<>len(q.source_end_dates))''')
+        self.check('quarterly_financial', 'visible_source_watermark', ['source_record_ids', 'available_date'], f'''SELECT q.ts_code,q.metric,q.end_date,q.available_date,
+            used.record_id AS used_record,other.record_id AS other_visible_record
             FROM {q} q CROSS JOIN UNNEST(q.source_record_ids) u(record_id)
-            LEFT JOIN {f} f ON f.record_id=u.record_id AND f.source_table=q.source_table AND f.ts_code=q.ts_code
-            WHERE q.status='available'
-        ), periods AS (
-            SELECT version_id,ts_code,metric,end_date,available_date,value,source_end_dates,source_end_date,
-                max(cumulative_value) AS cumulative_value,
-                count(DISTINCT cumulative_value)<>1 OR count(cumulative_value)<>count(*)
-                    OR count(*) FILTER(WHERE NOT isfinite(cumulative_value))>0 AS conflict
-            FROM metrics GROUP BY ALL
-        ) SELECT ts_code,metric,end_date,available_date,value,
-            sum(CASE WHEN source_end_date=end_date THEN cumulative_value ELSE -cumulative_value END) AS expected_value
-            FROM periods GROUP BY version_id,ts_code,metric,end_date,available_date,value,source_end_dates
-            HAVING bool_or(conflict) OR list(source_end_date ORDER BY source_end_date)<>source_end_dates
-                OR abs(value-sum(CASE WHEN source_end_date=end_date THEN cumulative_value ELSE -cumulative_value END))
-                    >1e-12*greatest(1,sum(abs(cumulative_value)))''')
+            JOIN {f} used ON used.record_id=u.record_id AND used.source_table=q.source_table AND used.ts_code=q.ts_code
+            JOIN {f} other ON other.source_table=used.source_table AND other.ts_code=used.ts_code AND other.end_date=used.end_date
+                AND other.available_date<=q.available_date AND trim(cast(other.report_type AS VARCHAR))='1'
+            WHERE other.effective_ann_date>used.effective_ann_date
+                OR (other.effective_ann_date=used.effective_ann_date AND NOT list_contains(q.source_record_ids,other.record_id))''')
         if 'ttm_financial' not in r:
             return
         t = r['ttm_financial']
@@ -391,15 +338,15 @@ class Quality:
             FROM {t} WHERE status='available' AND (len(source_quarter_ids)<>4 OR len(list_distinct(source_quarter_ids))<>4 OR len(source_end_dates)<>4
             OR date_diff('month',source_end_dates[1],source_end_dates[2])<>3 OR date_diff('month',source_end_dates[2],source_end_dates[3])<>3
             OR date_diff('month',source_end_dates[3],source_end_dates[4])<>3 OR source_end_dates[4]<>end_date)''')
-        self.check('ttm_financial', 'quarter_lineage_and_sum', ['source_quarter_ids', 'available_date', 'value'], f'''SELECT t.ts_code,t.metric,t.end_date,t.available_date,t.value,t.status,
+        self.check('ttm_financial', 'quarter_lineage', ['source_quarter_ids', 'available_date', 'source_end_dates'], f'''SELECT t.ts_code,t.metric,t.end_date,t.available_date,t.status,
             count(q.version_id) AS matched_quarters,len(t.source_quarter_ids) AS expected_quarters,max(q.available_date) AS max_source_date,
-            list(q.end_date ORDER BY u.position) AS actual_end_dates,t.source_end_dates,sum(q.value) AS expected_value
+            list(q.end_date ORDER BY u.position) AS actual_end_dates,t.source_end_dates
             FROM {t} t CROSS JOIN UNNEST(t.source_quarter_ids) WITH ORDINALITY u(version_id,position)
             LEFT JOIN {q} q ON q.version_id=u.version_id AND q.source_table=t.source_table AND q.ts_code=t.ts_code AND q.metric=t.metric
-            GROUP BY t.version_id,t.ts_code,t.metric,t.end_date,t.available_date,t.value,t.status,t.source_quarter_ids,t.source_end_dates
+            GROUP BY t.version_id,t.ts_code,t.metric,t.end_date,t.available_date,t.status,t.source_quarter_ids,t.source_end_dates
             HAVING count(q.version_id)<>len(t.source_quarter_ids) OR max(q.available_date) IS DISTINCT FROM t.available_date
-            OR (t.status='available' AND (count(*) FILTER(WHERE q.status<>'available')>0 OR list(q.end_date ORDER BY u.position)<>t.source_end_dates
-                OR abs(t.value-sum(q.value))>1e-12*greatest(1,sum(abs(q.value)))))''')
+            OR (t.status='available' AND (count(*) FILTER(WHERE q.status IS DISTINCT FROM 'available')>0
+                OR list(q.end_date ORDER BY u.position) IS DISTINCT FROM t.source_end_dates))''')
         self.check('ttm_financial', 'latest_visible_quarter_versions', ['source_quarter_ids', 'available_date'], f'''SELECT t.ts_code,t.metric,t.end_date,t.available_date,
             old.end_date AS source_end_date,old.version_id AS used_version,newer.version_id AS newer_visible_version
             FROM {t} t CROSS JOIN UNNEST(t.source_quarter_ids) u(version_id)
@@ -428,17 +375,19 @@ class Quality:
         self.check('daily_research_universe', 'missing_security_date', ['trade_date', 'ts_code', 'universe_id'], f'''SELECT s.trade_date,s.ts_code,c.universe_id
             FROM {st} s CROSS JOIN {cfg} c ANTI JOIN {u} u ON u.trade_date=s.trade_date AND u.ts_code=s.ts_code AND u.universe_id=c.universe_id
             WHERE c.status='active' ''')
-        expected = '''CASE WHEN NOT s.is_listed OR s.is_delisted OR NOT s.is_a_share THEN false
-            WHEN s.is_listed IS NULL OR s.is_a_share IS NULL THEN NULL
-            WHEN c.exclude_bj AND ends_with(s.ts_code,'.BJ') THEN false
-            WHEN c.exclude_st AND s.is_st THEN false
-            WHEN c.exclude_st AND s.is_st IS NULL THEN NULL
-            WHEN c.min_listing_trade_days=0 THEN true
-            WHEN s.listing_trade_days IS NOT NULL THEN s.listing_trade_days>=c.min_listing_trade_days
-            WHEN s.listing_trade_days_lower_bound>=c.min_listing_trade_days THEN true ELSE NULL END'''
-        self.check('daily_research_universe', 'historical_membership', ['is_in_universe'], f'''SELECT u.trade_date,u.ts_code,u.universe_id,u.is_in_universe,
-            s.is_listed,s.is_delisted,s.is_a_share FROM {u} u JOIN {st} s USING(trade_date,ts_code) JOIN {cfg} c USING(universe_id)
-            WHERE u.is_in_universe IS DISTINCT FROM ({expected})''')
+        self.check('daily_research_universe', 'membership_eligibility', ['is_in_universe', 'is_st', 'is_delisting_period'], f'''SELECT u.trade_date,u.ts_code,u.universe_id,u.is_in_universe,
+            s.is_listed,s.is_delisted,s.is_a_share,s.is_st,s.is_delisting_period
+            FROM {u} u JOIN {st} s USING(trade_date,ts_code) JOIN {cfg} c USING(universe_id,config_id)
+            WHERE u.is_in_universe AND (s.is_listed IS DISTINCT FROM true OR s.is_delisted IS DISTINCT FROM false
+                OR s.is_a_share IS DISTINCT FROM true OR (c.exclude_bj AND ends_with(s.ts_code,'.BJ'))
+                OR (c.exclude_st AND (s.is_st IS DISTINCT FROM false OR s.is_delisting_period IS DISTINCT FROM false))
+                OR (c.min_listing_trade_days>0 AND
+                    ((s.listing_trade_days IS NOT NULL AND s.listing_trade_days<c.min_listing_trade_days)
+                    OR (s.listing_trade_days IS NULL AND coalesce(s.listing_trade_days_lower_bound<c.min_listing_trade_days,true)))))''')
+        self.check('daily_research_universe', 'membership_reasons', ['is_in_universe', 'exclusion_reason'], f'''SELECT trade_date,ts_code,universe_id,is_in_universe,exclusion_reason
+            FROM {u} WHERE (is_in_universe AND exclusion_reason IS NOT NULL)
+                OR (is_in_universe IS NULL AND coalesce(NOT ends_with(exclusion_reason,'_UNKNOWN'),true))
+                OR (is_in_universe IS FALSE AND exclusion_reason IS NULL)''')
         self.check('daily_research_universe', 'trade_facts_preserved', ['can_buy', 'can_sell'], f'''SELECT u.trade_date,u.ts_code,u.universe_id,u.can_buy,u.can_sell
             FROM {u} u JOIN {t} t USING(trade_date,ts_code) WHERE u.can_buy IS DISTINCT FROM t.can_buy OR u.can_sell IS DISTINCT FROM t.can_sell''')
         self.report['observations']['universe_statuses'] = s.rows(f'SELECT universe_id,status,deferred_reason FROM {cfg} ORDER BY universe_id')

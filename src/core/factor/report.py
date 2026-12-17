@@ -14,22 +14,27 @@ when the two sides disagree because of PIT visibility rather than an error.
 """
 from core.data.store import qs
 from core.factor.registry import factor_map
+from core.market.prices import date_window
 
 DROP_RATIO = 0.5
 LARGE_DEVIATION = 0.05
 ANNOUNCEMENT_WINDOW_DAYS = 5
 
 
-def build_factor_coverage_report(store, config_root=None, factor_ids=None) -> dict:
+def build_factor_coverage_report(store, config_root=None, factor_ids=None, start=None, end=None) -> dict:
+    """start/end limit the denominator (quoted stock-days) to the researched interval;
+    experiments pass their own interval so the full calendar does not dilute coverage."""
     factor_ids = list(factor_ids) if factor_ids is not None else list(factor_map(config_root))
     relation = store.output_relation("l3", "factor_value")
     prices = store.output_relation("l1", "daily_adjusted_price")
     registered = ", ".join(f"({qs(factor_id)})" for factor_id in factor_ids)
+    window = ("WHERE " + date_window(store, start, end, "trade_date")
+              if start is not None or end is not None else "")
     store.db.execute(f"""CREATE OR REPLACE TEMP VIEW factor_coverage_daily AS
         WITH counts AS (
             SELECT factor_id, trade_date, count(*) AS value_count FROM {relation} GROUP BY 1,2
         ), quoted AS (
-            SELECT trade_date, count(*) AS quoted_count FROM {prices} GROUP BY 1
+            SELECT trade_date, count(*) AS quoted_count FROM {prices} {window} GROUP BY 1
         ), factors AS (
             SELECT factor_id FROM (VALUES {registered}) AS v(factor_id)
         )

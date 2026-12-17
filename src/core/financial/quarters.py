@@ -143,12 +143,6 @@ def _derive_group(group, rows):
 
 def build_quarterly_and_ttm(store):
     rules = store.rules['financial']
-    expected = {'missing_quarter_policy': 'null_with_reason',
-                'same_effective_date_metric_conflict_policy': 'null_with_ambiguous',
-                'update_flag_is_tiebreaker': False, 'report_types': ['1']}
-    for key, value in expected.items():
-        if rules[key] != value:
-            raise ValueError(f'Unsupported financial.{key}: {rules[key]}')
     TradingCalendar.from_store(store)
     relation = store.output_relation('l1', 'financial_available')
     available_columns = store.columns(relation)

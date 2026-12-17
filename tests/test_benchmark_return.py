@@ -181,5 +181,36 @@ def test_calibration_metrics_degenerate_inputs():
     assert single["tracking_error_daily"] == 0.0
 
 
+def test_benchmark_fixed_rules_do_not_read_assertion_metadata(built_store, monkeypatch):
+    from copy import deepcopy
+    from core.config.settings import load_settings
+
+    store, destination = built_store
+    rules = deepcopy(store.rules)
+    rules.pop("reference_market")
+    monkeypatch.setattr(store, "rules", rules)
+    official = store.output_relation("l1", "index_daily_available")
+    expected_official = store.rows(f"SELECT * FROM {official} ORDER BY ALL")
+    build_index_daily_available(store)
+    assert store.rows(f"SELECT * FROM {official} ORDER BY ALL") == expected_official
+
+    research = load_settings("factor_research.yaml", destination)
+    fixed_returns = deepcopy(research)
+    fixed_returns["benchmark"].pop("methods")
+    monkeypatch.setattr("core.benchmark.returns.load_settings", lambda *args: fixed_returns)
+    benchmark = store.output_relation("l3", "daily_benchmark_return")
+    expected = store.rows(f"SELECT * FROM {benchmark} ORDER BY ALL")
+    build_daily_benchmark_return(store, config_root=destination)
+    assert store.rows(f"SELECT * FROM {benchmark} ORDER BY ALL") == expected
+
+    report = build_benchmark_calibration(store, config_root=destination)
+    research["benchmark"]["calibration"].pop("variance_ddof")
+    monkeypatch.setattr("core.benchmark.calibration.load_settings", lambda *args: research)
+    assert build_benchmark_calibration(store, config_root=destination) == report
+    assert report["variance_ddof"] == 0
+    assert report["basis"] == research["benchmark"]["calibration"]["basis"]
+    assert set(report["methods"]) == set(research["benchmark"]["methods"])
+
+
 def test_benchmark_modules_pass_raw_access_guard():
     assert check_no_raw_access() == []

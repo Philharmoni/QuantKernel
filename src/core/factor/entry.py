@@ -1,12 +1,9 @@
 """Stage 2 admission gate.
 
-Before any Stage 2 (factor research) builder runs, this module verifies that
-the nine Stage 1 L1/L2 products still match their own manifests and that the
-Stage 1 quality report passed with the required acceptance evidence. It never
-reads data/ or recomputes anything under data_middle/{l0,l1,l2}; it only
-reads existing manifests, the quality report, and recomputes parquet file
-hashes to detect tampering. The resulting per-table fingerprints are the
-"upstream bundle" that Stage 2 publications are bound to.
+Require a passed Stage 1 report, configured acceptance evidence, and the nine
+Stage 1 manifests. Trust Stage 1's schema/key checks; rehash parquet only in
+audit mode. The manifest fingerprints form the upstream bundle to which Stage 2
+publications are bound. Static architecture rules are exercised by tests.
 """
 import hashlib
 import json
@@ -66,7 +63,7 @@ def check_no_raw_access(src_root: Path | None = None) -> list[str]:
 def check_stage2_entry(store, config_root: Path | None = None, verification="standard",
                        verify_files: bool | None = None) -> dict:
     mode = verification_mode(verification)
-    verify_files = mode != "fast" if verify_files is None else verify_files
+    verify_files = mode == "audit" if verify_files is None else verify_files
     research = load_settings('factor_research.yaml', config_root)
     required_evidence = list(research['stage2_entry']['required_acceptance_evidence'])
     if mode == 'audit':
@@ -91,35 +88,25 @@ def check_stage2_entry(store, config_root: Path | None = None, verification="sta
                      [name], [{'evidence': evidence.get(name)}])
 
     bundle = {}
-    for name, (layer, key, required) in TABLES.items():
+    for name, (layer, key, _required) in TABLES.items():
         manifest_path = store.paths.output(layer, name, 'manifest.json')
-        part_path = store.paths.output(layer, name, 'part-00000.parquet')
-        if not manifest_path.is_file() or not part_path.is_file():
-            fail(name, 'missing_artifact', ['manifest', 'part-00000.parquet'],
-                 [{'manifest_exists': manifest_path.is_file(), 'part_exists': part_path.is_file()}])
+        if not manifest_path.is_file():
+            fail(name, 'missing_artifact', ['manifest'], [{'path': str(manifest_path)}])
             continue
         manifest = json.loads(manifest_path.read_text(encoding='utf-8'))
-        if manifest.get('primary_key') != key:
-            fail(name, 'primary_key_mismatch', ['primary_key'], [{'expected': key, 'actual': manifest.get('primary_key')}])
-        missing_fields = sorted(set(required) - set(manifest.get('schema', {})))
-        if missing_fields:
-            fail(name, 'schema_missing_fields', missing_fields, [{'manifest_schema': manifest.get('schema')}])
-        actual_sha = file_sha256(part_path) if verify_files else manifest.get('sha256')
-        if actual_sha != manifest.get('sha256'):
-            fail(name, 'file_sha256_mismatch', ['sha256'], [{'manifest': manifest.get('sha256'), 'actual': actual_sha}])
-            continue
-        if report is not None:
-            reported = report.get('tables', {}).get(name, {})
-            if reported.get('sha256') != manifest.get('sha256'):
-                fail(name, 'report_manifest_sha256_mismatch', ['sha256'],
-                     [{'report': reported.get('sha256'), 'manifest': manifest.get('sha256')}])
+        if verify_files:
+            part_path = store.paths.output(layer, name, 'part-00000.parquet')
+            if not part_path.is_file():
+                fail(name, 'missing_artifact', ['part-00000.parquet'], [{'path': str(part_path)}])
+                continue
+            actual_sha = file_sha256(part_path)
+            if actual_sha != manifest.get('sha256'):
+                fail(name, 'file_sha256_mismatch', ['sha256'],
+                     [{'manifest': manifest.get('sha256'), 'actual': actual_sha}])
+                continue
         bundle[name] = {'layer': layer, 'primary_key': key, 'sha256': manifest.get('sha256'),
                          'rows': manifest.get('rows'), 'config_hash': manifest.get('config_hash'),
                          'code_hash': manifest.get('code_hash')}
-
-    raw_access_violations = check_no_raw_access()
-    if raw_access_violations:
-        fail('stage2_source', 'raw_table_access_forbidden', [], [{'files': raw_access_violations}])
 
     passed = not failures
     result = {

@@ -31,6 +31,8 @@ ALL_FACTOR_IDS = ["log_total_mv", "log_circ_mv", "ep_ttm", "sp_ttm", "cfp_ttm", 
                   "mom_12_1", "mom_6_1", "rev_20", "vol_20", "vol_60", "turn_20",
                   "amihud_20", "log_amount_20", "rev_yoy_q", "np_yoy_q", "roa_ttm", "roe_ttm"]
 COMPOSITE_FACTOR_IDS = ["composite_equal", "composite_icir_60"]
+# v2: yoy uses abs(base) and ROE/ROA require a positive denominator.
+FORMULA_V2_FACTOR_IDS = {"rev_yoy_q", "np_yoy_q", "roa_ttm", "roe_ttm"}
 
 
 def _parse(value):
@@ -42,8 +44,8 @@ def expected(golden_stage2_root):
     return json.loads((golden_stage2_root / "expected.json").read_text(encoding="utf-8"))
 
 
-@pytest.fixture(scope="module")
-def built_store(tmp_path_factory):
+@pytest.fixture(scope="module", params=["stage1", "stage2"])
+def built_store(tmp_path_factory, request):
     golden_stage2_root = PROJECT_ROOT / "tests" / "fixtures" / "golden_stage2"
     tmp_path = tmp_path_factory.mktemp("factor_baseline")
     destination = tmp_path / "configs"
@@ -60,7 +62,8 @@ def built_store(tmp_path_factory):
         limit_coverage_start="20200302", limit_coverage_end="20200605",
     )
     path.write_text(yaml.safe_dump(rules, allow_unicode=True), encoding="utf-8")
-    with Store(Paths(golden_stage2_root, tmp_path / "middle"), config_root=destination) as store:
+    with Store(Paths(golden_stage2_root, tmp_path / "middle"), config_root=destination,
+               stage=request.param) as store:
         build_calendar(store)
         build_adjusted_price(store)
         build_stock_state(store)
@@ -89,8 +92,10 @@ def test_registry_has_all_baseline_factors_with_complete_metadata():
     ids = [f["factor_id"] for f in registry["factors"]]
     assert ids == ALL_FACTOR_IDS + COMPOSITE_FACTOR_IDS
     for factor in registry["factors"]:
-        assert factor["version"] == 1
+        assert factor["version"] == (2 if factor["factor_id"] in FORMULA_V2_FACTOR_IDS else 1)
         assert factor["valid_from"] == "20180601"
+        assert isinstance(factor["description"], str) and factor["description"]
+        assert "formula" not in factor and "unit" not in factor
         assert factor["category"] in ("size", "value", "momentum", "volatility", "liquidity",
                                       "growth", "quality", "composite")
 
@@ -172,3 +177,97 @@ def test_coverage_and_vendor_reports_on_fixture(built_store):
 def test_factor_module_isolation_guards():
     assert check_no_raw_access() == []
     assert check_factor_label_isolation() == []
+
+
+@pytest.fixture
+def formula_store(monkeypatch):
+    import duckdb
+    from types import SimpleNamespace
+    from core.factor import compute
+
+    db = duckdb.connect()
+    db.execute("""CREATE TABLE v_quarterly AS SELECT * FROM (VALUES
+        (DATE '2020-05-06', 'NEG', DATE '2020-03-31', 'available', -50.0),
+        (DATE '2020-05-06', 'NEG', DATE '2019-03-31', 'available', -100.0),
+        (DATE '2020-05-06', 'WORSE', DATE '2020-03-31', 'available', -150.0),
+        (DATE '2020-05-06', 'WORSE', DATE '2019-03-31', 'available', -100.0),
+        (DATE '2020-05-06', 'POS', DATE '2020-03-31', 'available', 120.0),
+        (DATE '2020-05-06', 'POS', DATE '2019-03-31', 'available', 100.0),
+        (DATE '2020-05-06', 'ZERO', DATE '2020-03-31', 'available', 10.0),
+        (DATE '2020-05-06', 'ZERO', DATE '2019-03-31', 'available', 0.0)
+    ) t(trade_date, ts_code, end_date, status, value)""")
+    db.execute("""CREATE TABLE v_ttm AS SELECT * FROM (VALUES
+        (DATE '2020-05-06', 'POSEQ', DATE '2020-03-31', 'available', 10.0),
+        (DATE '2020-05-06', 'NEGEQ', DATE '2020-03-31', 'available', 10.0),
+        (DATE '2020-05-06', 'ZEROEQ', DATE '2020-03-31', 'available', 10.0)
+    ) t(trade_date, ts_code, end_date, status, value)""")
+    db.execute("""CREATE TABLE v_balance AS SELECT * FROM (VALUES
+        (DATE '2020-05-06', 'POSEQ', 100.0, 200.0),
+        (DATE '2020-05-06', 'NEGEQ', -100.0, -200.0),
+        (DATE '2020-05-06', 'ZEROEQ', 0.0, 0.0)
+    ) t(trade_date, ts_code, total_hldr_eqy_exc_min_int, total_assets)""")
+
+    def versions(store, view, table, metric, input_end=None, start=None, end=None):
+        source = "v_quarterly" if table == "quarterly_financial" else "v_ttm"
+        db.execute(f"CREATE OR REPLACE TEMP VIEW {view} AS SELECT * FROM {source}")
+
+    def current(store, view, source_view):
+        db.execute(f"""CREATE OR REPLACE TEMP VIEW {view} AS SELECT * FROM {source_view}
+                       QUALIFY end_date = max(end_date) OVER (PARTITION BY trade_date, ts_code)""")
+
+    def balance(store, view, input_end=None, start=None, end=None):
+        db.execute(f"CREATE OR REPLACE TEMP VIEW {view}_current AS SELECT * FROM v_balance")
+
+    monkeypatch.setattr(compute, "metric_versions_daily", versions)
+    monkeypatch.setattr(compute, "current_metric_daily", current)
+    monkeypatch.setattr(compute, "balance_versions_daily", balance)
+    yield SimpleNamespace(db=db)
+    db.close()
+
+
+def _factor_values(store, view):
+    return {row[0]: row[1] for row in store.db.execute(f"SELECT ts_code, value FROM {view}").fetchall()}
+
+
+def test_quarterly_yoy_uses_absolute_base_and_skips_zero_base(formula_store):
+    from core.factor.compute import quarterly_yoy_factor
+    view = quarterly_yoy_factor(formula_store, "np_yoy_q", "n_income_attr_p")
+    values = _factor_values(formula_store, view)
+    assert values["POS"] == pytest.approx(0.2)
+    assert values["NEG"] == pytest.approx(0.5)      # loss narrowed: improvement must be positive
+    assert values["WORSE"] == pytest.approx(-0.5)   # loss widened: negative
+    assert "ZERO" not in values
+
+
+def test_ttm_balance_factor_requires_positive_denominator(formula_store):
+    from core.factor.compute import ttm_balance_factor
+    for field in ("total_hldr_eqy_exc_min_int", "total_assets"):
+        view = ttm_balance_factor(formula_store, "x", field)
+        values = _factor_values(formula_store, view)
+        assert set(values) == {"POSEQ"}
+        assert values["POSEQ"] > 0
+
+
+def test_coverage_denominator_is_limited_to_the_experiment_interval(built_store):
+    full = build_factor_coverage_report(built_store, factor_ids=["log_total_mv"])
+    window = build_factor_coverage_report(built_store, factor_ids=["log_total_mv"],
+                                          start="20200406", end="20200430")
+    calendar = TradingCalendar.from_store(built_store)
+    days = [d for d in calendar.trade_dates if datetime(2020, 4, 6).date() <= d <= datetime(2020, 4, 30).date()]
+    assert window["summary"][0]["days"] <= len(days) < full["summary"][0]["days"]
+    assert window["summary"][0]["days"] > 0
+
+
+def test_merge_existing_replaces_only_selected_factors(built_store):
+    def snapshot():
+        relation = built_store.output_relation("l3", "factor_value")
+        return {row["factor_id"]: (row["n"], row["total"]) for row in built_store.rows(
+            f"SELECT factor_id, count(*) AS n, sum(value) AS total FROM {relation} GROUP BY 1")}
+    before = snapshot()
+    build_factor_values(built_store, factor_ids=["bp", "log_total_mv"], merge_existing=True)
+    after = snapshot()
+    assert set(after) == set(before) and len(before) > 2
+    for factor_id, expected in before.items():
+        assert after[factor_id] == pytest.approx(expected), factor_id
+    with pytest.raises(ValueError, match="explicit factor_ids"):
+        build_factor_values(built_store, merge_existing=True)

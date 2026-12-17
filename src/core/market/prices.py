@@ -12,8 +12,6 @@ def date_window(store, start=None, end=None, column="trade_date") -> str:
 
 
 def build_adjusted_price(store, start=None, end=None) -> dict:
-    if store.rules["price_adjustment"] != "raw_times_adj_factor":
-        raise ValueError("Unsupported price_adjustment; V1 uses raw_times_adj_factor")
     raw = store.raw("stk_factor_pro")
     calendar = store.output_relation("l1", "daily_calendar")
     numbers = ["open", "high", "low", "close", "adj_factor", "vol", "amount"]

@@ -16,9 +16,6 @@ from core.data.store import date_sql, qi
 def build_index_member_available(store) -> dict:
     """Validate and republish index_member_all's SW-style industry assignments."""
     raw = store.raw("index_member_all")
-    key = store.rules["reference_membership"]["index_member_key"]
-    if key != ["ts_code", "l1_code", "in_date"]:
-        raise ValueError("reference_membership.index_member_key must be [ts_code, l1_code, in_date]")
     normalized = f"""
         SELECT ts_code, l1_code, l1_name, l2_code, l2_name, l3_code, l3_name,
                {date_sql(qi('in_date'))} AS in_date,
@@ -55,9 +52,6 @@ def build_index_member_available(store) -> dict:
 def build_index_weight_available(store) -> dict:
     """Validate and republish index_weight's periodic constituent weights."""
     raw = store.raw("index_weight")
-    key = store.rules["reference_membership"]["index_weight_key"]
-    if key != ["index_code", "con_code", "trade_date"]:
-        raise ValueError("reference_membership.index_weight_key must be [index_code, con_code, trade_date]")
     normalized = f"""
         SELECT index_code, con_code,
                {date_sql(qi('trade_date'))} AS trade_date,

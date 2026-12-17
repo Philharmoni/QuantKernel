@@ -1,3 +1,4 @@
+import argparse
 import json
 
 import _bootstrap  # noqa: F401
@@ -6,6 +7,7 @@ from core.data.inventory import compare_inventories
 
 
 def main() -> None:
+    argparse.ArgumentParser(description="Compare saved local and server raw inventories").parse_args()
     paths = load_paths()
     root = paths.output("verification")
     local = json.loads((root / "local_inventory.json").read_text(encoding="utf-8"))

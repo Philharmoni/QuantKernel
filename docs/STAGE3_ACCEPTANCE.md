@@ -1,6 +1,6 @@
 # Stage 3 历史验收记录
 
-> 本文记录策略研究框架、授权和阶段验收，不是每次回测的自动日志。当前规则见 `specs/STAGE3_STRATEGY_RESEARCH.md`，待办见 `../TODO.md`；每次回测的详细记录以 `strategy_research/` 下的运行 manifest、预注册、trial ledger、verification 和 evidence 为准。
+> 本文记录策略研究框架、授权和阶段验收，不是每次回测的自动日志。当前规则见 `specs/STAGE3_STRATEGY_RESEARCH.md`，待办见 `TODO.md`；每次回测的详细记录以 `strategy_research/` 下的运行 manifest、预注册、trial ledger、verification 和 evidence 为准。
 
 ## 当前结论
 
@@ -34,7 +34,7 @@
 
 - 初版硬约束在全部 67 个调仓日均不可行，没有伪造仓位或订单。
 - 经单独授权，行业主动偏离调整为 10%，市值暴露改为仅诊断；其他经济边界不变。
-- 调整后 1 天形成目标、66 天执行 `infeasible_keep_positions` 安全降级。不可行时的可行修复仍见 `../TODO.md`，不能擅自放宽约束。
+- 调整后 1 天形成目标、66 天执行 `infeasible_keep_positions` 安全降级。不可行时的可行修复仍见 `TODO.md`，不能擅自放宽约束。
 
 ## Step 5：执行与 R1 账户
 
